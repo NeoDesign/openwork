@@ -4,24 +4,8 @@ import { fileURLToPath } from "node:url";
 import { z } from "zod";
 import { appendAgentInstructions, createInstructionSection } from "./agent-instruction-compose.js";
 import { correctWorkspaceRoot, workspaceFileGuidance, workspaceFileHooks } from "./workspace-file-destinations.js";
+import { questionToolDefinition } from "./openwork-agent-questions.js";
 import { automationRuntimeKnowledge } from "../automation-runtime-knowledge.js";
-
-/**
- * OpenWork Capabilities Knowledge Plugin
- *
- * Injects knowledge about OpenWork's capabilities into the agent's system
- * prompt so it can proactively help users with:
- * - Adding AI providers (including local models via Ollama)
- * - Fixing authorized folders
- * - Connect, Library, and custom MCP servers
- * - Using OpenWork Cloud
- * - Finding OpenWork docs before falling back to code
- * - Other sessions, skills, automations, plugins
- *
- * Each rule lives in exactly one place: Connect tool mechanics are in the base
- * agent prompt, readiness in the runtime steering, app control and browser
- * mechanics in the extensions plugin, and live catalogs in their own sections.
- */
 
 const OPENWORK_CAPABILITIES_KNOWLEDGE = `You are running inside OpenWork.
 
@@ -108,7 +92,6 @@ async function existingDocsDir(): Promise<string | null> {
       const info = await stat(candidate);
       if (info.isDirectory()) return candidate;
     } catch {
-      // Try the next layout.
     }
   }
   return null;
@@ -188,8 +171,14 @@ function excerpt(content: string, query: string): string {
   return content.slice(from, from + 500).replace(/\s+/g, " ").trim();
 }
 
-export const OpenWorkCapabilitiesKnowledge = async (context?: Parameters<typeof workspaceFileHooks>[0]) => ({
-  ...workspaceFileHooks(context),
+export const OpenWorkCapabilitiesKnowledge = async (context?: Parameters<typeof workspaceFileHooks>[0]) => {
+  const fileHooks = workspaceFileHooks(context);
+  return {
+  ...fileHooks,
+  "tool.definition": async (input: { toolID: string }, output: { description: string; jsonSchema?: unknown }) => {
+    await fileHooks["tool.definition"](input, output);
+    questionToolDefinition(input, output);
+  },
   "experimental.chat.system.transform": async (_input: unknown, output: { system: string[] }) => {
     if (context?.directory) correctWorkspaceRoot(output.system, context.directory);
     appendAgentInstructions(output.system,
@@ -231,4 +220,5 @@ export const OpenWorkCapabilitiesKnowledge = async (context?: Parameters<typeof 
       },
     },
   },
-});
+  };
+};
