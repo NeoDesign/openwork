@@ -4,6 +4,7 @@ import { desktopPolicyKeys, type BrandAccentColor } from "@openwork/types/den/de
 
 import { useNotificationStore } from "../../kernel/notification-store";
 import { useOrgRestrictions } from "./desktop-config-provider";
+import { resolveForgeAppName, resolveForgeLogoUrl } from "./forge-brand-layer";
 
 const LIGHT_FG_COLORS = new Set<BrandAccentColor>(["yellow", "lime", "mint", "sky"]);
 
@@ -56,11 +57,11 @@ export function BrandThemeEffect() {
 }
 
 export function useBrandLogoUrl(): string | undefined {
-  return useOrgRestrictions().brandLogoUrl;
+  return resolveForgeLogoUrl(useOrgRestrictions().brandLogoUrl);
 }
 
 export function useBrandAppName(): string {
-  return useOrgRestrictions().brandAppName ?? "OpenWork";
+  return resolveForgeAppName(useOrgRestrictions().brandAppName);
 }
 
 const POLICY_NOTIFICATION_DEDUPE = "desktop-policy-active";

@@ -279,7 +279,7 @@ export function AccountStatusMenu(props: AccountStatusMenuProps) {
     : restoringSession ? serverLabel : "Sign in";
   const accountDetail = signedIn
     ? serverLabel
-    : restoringSession ? "Restoring your session" : "Sync with OpenWork Cloud";
+    : restoringSession ? "Restoring your session" : "Sync with NEOs Quantum Forge Cloud";
 
   const runtimeStatus = props.showConnectionStatus
     ? resolveRuntimeStatus({
