@@ -841,13 +841,22 @@ export function AppSidebar(props: AppSidebarProps) {
         {brandLogoUrl ? (
           <div
             data-testid="brand-logo"
-            className="flex h-14 min-w-0 flex-1 items-center px-3 pb-3 pt-2 mac:pt-0"
+            className="flex h-14 min-w-0 flex-1 items-center gap-2.5 px-3 pb-3 pt-2 mac:pt-0"
           >
             <img
               src={brandLogoUrl}
-              alt="Organization logo"
-              className="max-h-9 w-auto max-w-[min(140px,100%)] object-contain object-left"
+              alt={brandAppName}
+              onError={(e) => {
+                e.currentTarget.style.display = "none";
+              }}
+              className="h-9 w-9 shrink-0 rounded-md object-cover object-top dark:mix-blend-screen"
             />
+            <span
+              className="truncate text-[14px] font-medium tracking-[-0.3px]"
+              title={brandAppName}
+            >
+              {brandAppName}
+            </span>
           </div>
         ) : (
           <div data-sidebar-brand className="flex h-11 min-w-0 flex-1 items-center gap-1.5 pl-4 pr-1">

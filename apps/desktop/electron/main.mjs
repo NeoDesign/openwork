@@ -487,6 +487,7 @@ const linuxDesktopIntegration = createLinuxDesktopIntegration({
 // the Electron default icon is shown without this.
 function resolveAppIconPath() {
   const candidates = [
+    path.resolve(__dirname, "../resources/icons/forge-brand/forge-portrait-close.png"),
     // Dev: match Tauri's separate dev icon so the dev app is visibly distinct.
     ...(isDevMode
       ? [
@@ -3046,7 +3047,11 @@ async function createMainWindowInner() {
   } else {
     Object.assign(windowAppearanceOptions, {
       titleBarStyle: "hidden",
-      titleBarOverlay: { height: 40 },
+      titleBarOverlay: {
+        color: "#0b0c0e",
+        symbolColor: "#e4e4e7",
+        height: 40,
+      },
     });
   }
 
