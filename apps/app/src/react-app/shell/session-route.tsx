@@ -117,7 +117,7 @@ import type { ActivityResource } from "@/react-app/kernel/activity-types";
 import { encodeConnectSkillToken } from "@/react-app/domains/session/surface/composer/connect-skill-token";
 import { AutomationsPage } from "@/react-app/domains/automations/automations-page";
 import { automationProviderCatalog } from "@/react-app/domains/automations/automation-model-options";
-import { remoteThreadAttentionBySession, useRemoteThreadAttentionKey } from "@/react-app/domains/session/remote-threads/remote-thread-store";
+import { remoteThreadAttentionBySession, setRemoteSessionLiveSync, useRemoteThreadAttentionKey } from "@/react-app/domains/session/remote-threads/remote-thread-store";
 import { CreatedSkillSharingProvider } from "./created-skill-sharing-provider";
 import { RemoteSessionHeader, RemoteSessionSurface } from "@/react-app/domains/session/remote-threads/remote-session-surface";
 import { isRemoteSessionRouteId, remoteSessionRouteId } from "@/lib/remote-session-route";
@@ -173,6 +173,7 @@ import { appendQuoteToDraft } from "@/react-app/domains/session/links/selection-
 import { SIDE_QUESTION_COMMAND } from "@/react-app/domains/session/links/side-question";
 import { showSideChatTab, useSideQuestionStore } from "@/react-app/domains/session/links/side-question-store";
 import { withSideChatActivity } from "@/react-app/domains/session/sidebar/side-chat-status";
+import { useComputerStore } from "@/react-app/domains/session/computer/computer-store";
 import { resolveWorkbenchPaneEndpoint } from "@/react-app/domains/session/chat/pane-runtime";
 import {
   useModelCollectionsStore,
@@ -224,6 +225,7 @@ import {
 } from "@/react-app/domains/connections/cloud-mcp-submit-readiness";
 import { RenameWorkspaceModal } from "@/react-app/domains/workspace/rename-workspace-modal";
 import { cloudSurfaceAvailable } from "@/react-app/domains/cloud/cloud-surface-availability";
+import { SandboxTrialNotice } from "./sandbox-trial-notice";
 import { useDenAuth } from "@/react-app/domains/cloud/den-auth-provider";
 import {
   hasOpenWorkModelsAvailable,
@@ -560,6 +562,8 @@ export function SessionRoute() {
     endpointForSessionWorkspace,
     refreshRouteState,
     reloadWorkspaceSessions,
+    previewSessionArchive,
+    confirmSessionArchive,
     rememberPendingCreatedSession,
     createWorkspaceSessionMetadataCallbacks,
     handleRuntimeSessionCreated,
@@ -892,8 +896,11 @@ export function SessionRoute() {
   }, [seedWorkspaceActivitySessions, workspaceSessionGroups]);
 
   const attentionLocale = currentLocale();
+  const remoteSessionLiveSyncEnabled = useDesktopFeature("remoteSessionLiveSync");
+  setRemoteSessionLiveSync(remoteSessionLiveSyncEnabled);
   const remoteAttentionKey = useRemoteThreadAttentionKey();
   const sideChats = useWorkbenchStore((state) => state.sideChats);
+  const inlineSuggestions = useDesktopFeature("composerInlineSuggestions");
   const sessionTreeEnabled = useDesktopFeature("sessionTree");
   const sideQuestionsEnabled = useDesktopFeature("sideQuestions");
   const sideChatFromSelectionEnabled = useDesktopFeature("sideChatFromSelection");
@@ -902,7 +909,8 @@ export function SessionRoute() {
     if (!canLinkSessionTo(sessionsByWorkspaceIdRef.current[workspaceId] ?? [], parent.sessionId)) return undefined;
     return { kind: "side", parentID: parent.sessionId };
   }, [sessionTreeEnabled, sessionsByWorkspaceIdRef]);
-  const sidebarSessionAttention = useMemo(() => {
+  const computerRequests = useComputerStore((state) => state.requests);
+  const resolveSidebarSessionAttention = useCallback((requests?: typeof computerRequests) => {
     const remoteAttention = remoteThreadAttentionBySession(remoteAttentionKey);
     const statusById: Record<string, string> = {};
     const labelById: Record<string, string> = {};
@@ -913,12 +921,13 @@ export function SessionRoute() {
         statuses: sessionActivityByWorkspaceId[group.workspace.id],
         waiting: sessionWaitingByWorkspaceId[group.workspace.id],
         childIds: sessionChildIdsByWorkspaceId[group.workspace.id],
+        computerRequests: requests,
       });
       for (const session of group.sessions) {
         const entry = attention.get(session.id);
         if (!entry) continue;
         statusById[session.id] = sessionAttentionSidebarStatus(entry);
-        const kind = entry.blockedBy?.kind ?? sessionWaitingByWorkspaceId[group.workspace.id]?.[session.id];
+        const kind = entry.blockedBy?.kind ?? (requests?.[session.id] ? "permission" : sessionWaitingByWorkspaceId[group.workspace.id]?.[session.id]);
         if (entry.status === "waiting" && kind) kindById[session.id] = kind;
         if (entry.blockedBy) {
           labelById[session.id] = sessionAttentionLabel(entry.blockedBy);
@@ -937,6 +946,10 @@ export function SessionRoute() {
     }
     return { statusById: withSideChatActivity(statusById, sideChats, workspaceSessionGroups), labelById, sourceById, kindById };
   }, [attentionLocale, remoteAttentionKey, selectWorkspaceAttention, sideChats, sessionActivityByWorkspaceId, sessionWaitingByWorkspaceId, sessionChildIdsByWorkspaceId, workspaceSessionGroups]);
+  const sidebarRunAttention = useMemo(() => resolveSidebarSessionAttention(), [resolveSidebarSessionAttention]);
+  const sidebarSessionAttention = useMemo(() => Object.keys(computerRequests).length
+    ? resolveSidebarSessionAttention(computerRequests)
+    : sidebarRunAttention, [computerRequests, resolveSidebarSessionAttention, sidebarRunAttention]);
   const sidebarSessionStatusById = sidebarSessionAttention.statusById;
   const selectedSidebarSession = useMemo(() => {
     if (!selectedWorkspaceId || !selectedSessionId) return null;
@@ -1019,6 +1032,7 @@ export function SessionRoute() {
     cloudProviderSyncReady,
     cloudProviderList,
     refreshCloudProviderSync,
+    resyncGatewaySignIn,
     liveProviderSync,
   } = useSessionProviderAuth({
     opencodeClient: providerAuthClient,
@@ -1155,14 +1169,7 @@ export function SessionRoute() {
         openUrl: (url) => platform.openLink(url),
         resync: async () => {
           synced = false;
-          const liveSyncSkipsManualRefresh = sessionProviderAuthStore.getSnapshot().liveGatewayProviders !== null;
-          if (liveSyncSkipsManualRefresh) {
-            const result = await sessionProviderAuthStore.runCloudProviderSync("manual");
-            synced = result?.outcome === "handled_live" || result?.outcome === "handled_server_side";
-            return;
-          }
-          await refreshCloudProviderSync("manual");
-          synced = sessionProviderAuthStore.getSnapshot().gatewayUsageProviderScope != null;
+          synced = await resyncGatewaySignIn();
         },
         isConnected: () => synced && (request
           ? sessionProviderAuthStore.isGatewayModelAvailable(provider, request.model)
@@ -1178,7 +1185,7 @@ export function SessionRoute() {
       if (!signal.aborted && !request) toast.error(describeRouteError(error));
       return false;
     }
-  }, [platform, refreshCloudProviderSync, sessionProviderAuthStore]);
+  }, [platform, resyncGatewaySignIn, sessionProviderAuthStore]);
   const refreshOrganizationModelAccess = useCallback(async () => {
     await refreshCloudProviderSync("manual");
   }, [refreshCloudProviderSync]);
@@ -2413,6 +2420,7 @@ export function SessionRoute() {
       listAgents,
       onSelectAgent: setNewTaskAgent,
       listCommands: listSlashCommands,
+      inlineSuggestions,
       searchFiles: async (query: string) => {
         const trimmed = query.trim();
         if (!trimmed || !opencodeClient) return [];
@@ -2441,6 +2449,7 @@ export function SessionRoute() {
     handleOpenSettings,
     listAgents,
     listSlashCommands,
+    inlineSuggestions,
     local,
     modelUnavailableMessage,
     modelRecoveryScope,
@@ -2993,15 +3002,8 @@ export function SessionRoute() {
     navigateToWorkspaceSession,
     reloadWorkspaceSessions,
     draftScope: sessionDraftScope,
-    onArchivedChange: (workspaceId, sessionId, archived) => {
-      setSessionsByWorkspaceId(current => {
-        const sessions = current[workspaceId];
-        if (!sessions) return current;
-        return { ...current, [workspaceId]: sessions.map(session => session.id === sessionId
-          ? { ...session, time: { ...session.time, archived: archived ? Date.now() : 0 } }
-          : session) };
-      });
-    },
+    previewArchivedChange: previewSessionArchive,
+    onArchivedChange: confirmSessionArchive,
   });
   const handleArchiveSession = async (sessionId: string, archived: boolean, workspaceId: string) => {
     await archiveSessionInWorkspace(workspaceId, sessionId, archived);
@@ -3786,6 +3788,7 @@ export function SessionRoute() {
       />
     ) : null}
     <SessionPage
+      sandboxTrialNotice={<SandboxTrialNotice />}
       ref={composerImpressionRef}
       currentSessionArchive={currentSessionArchive}
       sessionReferenceInventories={sessionReferenceInventories}
@@ -3949,6 +3952,7 @@ export function SessionRoute() {
       onSessionTabsChange={(tabs) => {
         sessionTabNavRef.current = { ...sessionTabNavRef.current, options: tabs };
       }}
+      runtimeSessionStatusById={sidebarRunAttention.statusById}
       sidebar={{
         workspaceSessionGroups,
         selectedWorkspaceId,

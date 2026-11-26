@@ -55,7 +55,14 @@ export function createBrowserPanel({ getWindow, remoteDebugPort, onDeepLink, che
   // in-chat question asked before a secret is entered. Without a store nothing here changes.
   secrets = /** @type {ReturnType<typeof import("@openwork/computer-use/browser-secrets").createBrowserSecrets> | undefined} */ (undefined),
   secretsEnabled = /** @type {() => boolean | Promise<boolean>} */ (() => false),
-  approveSecret = /** @type {((sessionId: string, request: { site: string, label: string, kind: string, field: string }, signal: AbortSignal) => Promise<boolean>) | undefined} */ (undefined) }) {
+  approveSecret = /** @type {((sessionId: string, request: { site: string, label: string, kind: string, field: string }, signal: AbortSignal) => Promise<boolean>) | undefined} */ (undefined),
+  // Fields filled with a private value: whether the feature is on (read at each use), the in-chat question that
+  // lists every command and takes what the person pastes, and the runner. What a command prints, and what the
+  // person pasted, goes to `secrets` for redaction and to the page.
+  valuesEnabled = /** @type {() => boolean | Promise<boolean>} */ (() => false),
+  approveValues = /** @type {((sessionId: string, request: { site: string, fills: Array<{ field: string, command: string[] } | { field: string, ask: string, kept?: true }> }, signal: AbortSignal) => Promise<{ approved: boolean, values: Array<string | null>, keep: boolean[], refused?: { code: string, error: string } }>) | undefined} */ (undefined),
+  runValueCommand = /** @type {((command: string[], signal: AbortSignal) => Promise<import("@openwork/computer-use/value-command").ValueCommandResult>) | undefined} */ (undefined),
+  noteValueFill = /** @type {((sessionId: string, fill: { site: string, field: string, source: "command" | "paste" | "kept", program?: string, result: string }) => void) | undefined} */ (undefined) }) {
   // A page can echo a secret, or keep a placeholder, in its title or address. Whatever of a page
   // this file shows, remembers or logs passes through here first.
   /** @template T @param {T} text @returns {T | string} */
@@ -100,8 +107,9 @@ export function createBrowserPanel({ getWindow, remoteDebugPort, onDeepLink, che
     }
     return websiteRulesArrival.arrived;
   }
-  /** The address website rules judge: a WebSocket connects to its site over http or https. */
+  /** Judge local object URLs by their web origin and WebSockets by their HTTP counterpart. */
   function websiteAddress(url) {
+    if (String(url).startsWith("blob:")) return URL.parse(url)?.origin ?? url;
     return String(url).replace(/^ws(s?):/i, "http$1:");
   }
   /** What the rules decide for an address; while new rules load, nothing opens. */
@@ -984,6 +992,10 @@ export function createBrowserPanel({ getWindow, remoteDebugPort, onDeepLink, che
     secrets,
     secretsEnabled,
     approveSecret,
+    valuesEnabled,
+    approveValues,
+    runValueCommand,
+    noteValueFill,
     armSecretSwap: async ({ tabId }) => {
       const tab = getBrowserTab(tabId);
       return Boolean(tab && secretInterception) && await secretInterception.arm(tab);
@@ -1154,7 +1166,14 @@ export function createBrowserPanel({ getWindow, remoteDebugPort, onDeepLink, che
       runDetachedTask("initialize browser tab", () => view.webContents.loadURL("about:blank"));
     }
     view.webContents.setWindowOpenHandler(({ url: targetUrl, disposition }) => {
-      if (!/^https?:\/\//i.test(targetUrl)) return { action: "deny" };
+      if (!isHttpUrl(targetUrl)) {
+        // Let Chromium resolve a generated file with the opener's blob token.
+        const origin = URL.parse(targetUrl)?.origin;
+        if (!targetUrl.startsWith("blob:") || !origin || !isHttpUrl(origin)
+          || origin !== view.webContents.mainFrame.origin) return { action: "deny" };
+        const decision = websiteDecision(targetUrl);
+        if (decision.effect === "deny" || (decision.effect === "ask" && !websiteApproved(targetUrl))) return { action: "deny" };
+      }
       // The shared all-request policy hook checks popup requests too. Never
       // fall back to an external browser when that policy denies a request.
       return { action: "allow", overrideBrowserWindowOptions: { webPreferences: BROWSER_SECURITY_PREFERENCES }, createWindow: (options) => {

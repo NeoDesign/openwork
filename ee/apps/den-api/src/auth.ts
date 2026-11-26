@@ -1,5 +1,6 @@
 import * as crypto from "node:crypto";
 import { recordFreeAutoSignIn } from "@openwork-ee/den-db";
+import { WorkspaceLimitReachedError, recordFounderWithinLimit, recordWorkspaceLimitReached } from "./workspace-create-limit.js";
 import { readOrganizationMetadata } from "@openwork/types/den/managed-models-policy";
 import { invalidateTeamInferenceOAuth, revokeMemberGatewayCredentials } from "./llm/inference-provider-lifecycle.js";
 import { runPostOrganizationMemberChangeHooks } from "./organization-member-hooks.js";
@@ -492,25 +493,6 @@ function readSignUpInvite(ctx: { request?: Request; query?: unknown; body?: unkn
   return readRequestQueryParam(ctx.request, "invite") ?? readStringProperty(ctx.query, "invite") ?? readStringProperty(ctx.body, "invite");
 }
 
-async function invitationLinkVerifiesEmail(input: { inviteToken: string | null; email: string }) {
-  if (!input.inviteToken) {
-    return false;
-  }
-
-  const [invitation] = await db
-    .select({ organizationId: schema.InvitationTable.organizationId })
-    .from(schema.InvitationTable)
-    .where(and(
-      eq(schema.InvitationTable.inviteToken, input.inviteToken),
-      eq(schema.InvitationTable.status, "pending"),
-      gt(schema.InvitationTable.expiresAt, new Date()),
-      sql`lower(${schema.InvitationTable.email}) = ${input.email.trim().toLowerCase()}`,
-    ))
-    .limit(1);
-
-  return Boolean(invitation);
-}
-
 async function isEmailAlreadyVerified(email: string) {
   const [user] = await db
     .select({ emailVerified: schema.AuthUserTable.emailVerified })
@@ -860,15 +842,14 @@ export const auth = betterAuth({
           if (ssoProviderId && await isScimDeprovisionedEmailForSsoProvider({ ssoProviderId, email })) {
             throw new APIError("FORBIDDEN", { message: SCIM_DEPROVISIONED_SIGN_IN_MESSAGE });
           }
-          const verifiedByInvitation = context?.path === "/sign-up/email"
-            && await invitationLinkVerifiesEmail({ inviteToken: readSignUpInvite(context), email });
-          const verifiedByBootstrap = !verifiedByInvitation && context?.path === "/sign-up/email"
+          const passwordSignup = context?.path === "/sign-up/email";
+          const verifiedByBootstrap = passwordSignup
             && Boolean(await authorizeInitialAdminBootstrapSignup({ body: context.body, email }));
           return {
             data: {
               ...user,
               email,
-              ...(verifiedByInvitation || verifiedByBootstrap ? { emailVerified: true } : {}),
+              ...(passwordSignup ? { emailVerified: verifiedByBootstrap } : {}),
             },
           };
         },
@@ -1606,6 +1587,16 @@ export const auth = betterAuth({
           if ("capabilities" in metadata) {
             const { capabilities: _ignored, ...retained } = metadata;
             return { data: { metadata: retained } };
+          }
+        },
+        afterCreateOrganization: async ({ organization, user }) => {
+          const userId = normalizeDenTypeId("user", user.id);
+          try {
+            await recordFounderWithinLimit(normalizeDenTypeId("organization", organization.id), userId);
+          } catch (error) {
+            if (!(error instanceof WorkspaceLimitReachedError)) throw error;
+            await recordWorkspaceLimitReached({ requestId: null, method: "POST", route: "/api/auth/organization/create", userId });
+            throw new APIError("FORBIDDEN", { ...error.body, code: error.body.error });
           }
         },
         beforeUpdateOrganization: async ({ organization }) => {

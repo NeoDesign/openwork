@@ -1,4 +1,4 @@
-import { relations } from "drizzle-orm"
+import { relations, sql } from "drizzle-orm"
 import {
   bigint,
   boolean,
@@ -7,6 +7,7 @@ import {
   json,
   mysqlEnum,
   mysqlTable,
+  primaryKey,
   smallint,
   timestamp,
   uniqueIndex,
@@ -514,6 +515,44 @@ export const DesktopFreeProofNonceTable = mysqlTable("desktop_free_proof_nonces"
   expires_at: timestamp("expires_at", { fsp: 3 }).notNull(),
 }, (table) => [index("desktop_free_proof_nonce_expiry").on(table.expires_at)])
 
+export const FundedModelSuspensionTable = mysqlTable("funded_model_suspension", {
+  reference_hash: varchar("reference_hash", { length: 64 }).notNull().primaryKey(),
+  provider_reference: varchar("provider_reference", { length: 128 }).notNull(),
+  user_id: denTypeIdColumn("user", "user_id").notNull(),
+  suspended_by: denTypeIdColumn("user", "suspended_by").notNull(),
+  suspended_at: timestamp("suspended_at", { fsp: 3 }).notNull().defaultNow(),
+  released_at: timestamp("released_at", { fsp: 3 }),
+  released_by: denTypeIdColumn("user", "released_by"),
+  release_reference: varchar("release_reference", { length: 128 }),
+}, t => [index("funded_model_suspension_user").on(t.user_id, t.released_at)])
+
+export const FreeAutoSafetyCaseTable = mysqlTable("free_auto_safety_case", {
+  case_key: varchar("case_key", { length: 64 }).notNull().primaryKey(),
+  case_id: varchar("case_id", { length: 128 }).notNull(),
+  identifier: varchar("identifier", { length: 64 }),
+  notice: mysqlEnum("notice", ["warning", "deactivation", "local_review"]).notNull(),
+  reason: varchar("reason", { length: 100 }),
+  state: mysqlEnum("state", ["review", "blocked", "closed"]).notNull(),
+  issued_at: timestamp("issued_at", { fsp: 3 }).notNull(),
+  reviewer_id: denTypeIdColumn("user", "reviewer_id"),
+  decision: varchar("decision", { length: 40 }),
+  review_history: json("review_history").$type<{ decision: string; reviewerId: string; at: string }[]>(),
+  ...timestamps,
+}, t => [index("free_auto_safety_case_enforce").on(t.identifier, t.state), index("free_auto_safety_case_queue").on(t.state, t.issued_at)])
+
+export const FreeAutoSafetyMemberTable = mysqlTable("free_auto_safety_member", {
+  identifier: varchar("identifier", { length: 64 }).notNull().primaryKey(),
+  user_id: denTypeIdColumn("user", "user_id").notNull(),
+})
+
+export const FreeAutoSafetyPauseTable = mysqlTable("free_auto_safety_pause", {
+  identifier: varchar("identifier", { length: 64 }).notNull().primaryKey(),
+  expires_at: timestamp("expires_at", { fsp: 3 }).notNull(),
+  actor_id: denTypeIdColumn("user", "actor_id").notNull(),
+  reason: varchar("reason", { length: 32 }).notNull(),
+  updated_at: timestamps.updated_at,
+})
+
 export const InferenceFreeUsageBucketTable = mysqlTable("inference_free_usage_buckets", {
   id: varchar("id", { length: 64 }).notNull().primaryKey(),
   identity_hash: varchar("identity_hash", { length: 64 }).notNull(),
@@ -523,7 +562,25 @@ export const InferenceFreeUsageBucketTable = mysqlTable("inference_free_usage_bu
   used_amount: bigint("used_amount", { mode: "number" }).notNull().default(0),
 }, (table) => [uniqueIndex("inference_free_usage_identity_window").on(table.identity_hash, table.window_start_at)])
 
+export const FreeAutoOrgFounderTable = mysqlTable("free_auto_org_founder", {
+  organization_id: denTypeIdColumn("organization", "organization_id").notNull().primaryKey(),
+  founder_user_id: denTypeIdColumn("user", "founder_user_id").notNull(),
+}, (table) => [index("free_auto_org_founder_user").on(table.founder_user_id)])
+
+export const WorkspaceCreateLimitRuleTable = mysqlTable("workspace_create_limit_rule", {
+  scope: mysqlEnum("scope", ["email", "domain"]).notNull(),
+  value: varchar("value", { length: 320 }).notNull(),
+  workspace_limit: int("workspace_limit"),
+  set_by_user_id: denTypeIdColumn("user", "set_by_user_id").notNull(),
+  updated_at: timestamp("updated_at", { fsp: 3 }).notNull().default(sql`CURRENT_TIMESTAMP(3) ON UPDATE CURRENT_TIMESTAMP(3)`),
+}, (table) => [primaryKey({ columns: [table.scope, table.value] })])
+
+export const WorkspaceCreateIdentityTable = mysqlTable("workspace_create_identity", {
+  identity: varchar("identity", { length: 320 }).notNull().primaryKey(),
+})
+
 export const InferenceFreeUsageTable = mysqlTable("inference_free_usage", {
+  desktop_hash: varchar("desktop_hash", { length: 64 }),
   request_id: varchar("request_id", { length: 64 }).notNull().primaryKey(),
   completion_id: varchar("completion_id", { length: 255 }),
   principal_hash: varchar("principal_hash", { length: 64 }).notNull(),
@@ -539,6 +596,8 @@ export const InferenceFreeUsageTable = mysqlTable("inference_free_usage", {
   created_at: timestamps.created_at,
 }, (table) => [uniqueIndex("inference_free_usage_completion").on(table.completion_id),
   index("inference_free_usage_principal_created").on(table.principal_hash, table.created_at),
+  index("inference_free_usage_created_amount").on(table.created_at, table.amount),
+  index("inference_free_usage_desktop_created").on(table.desktop_hash, table.created_at),
   index("inference_free_usage_org_created").on(table.organization_id, table.created_at)])
 
 export const inferenceKey = InferenceKeyTable
