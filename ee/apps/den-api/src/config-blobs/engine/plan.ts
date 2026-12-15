@@ -63,6 +63,7 @@ export type BuildPlanInput = {
   sourceInstanceId?: string
   sameOrganization?: boolean
   baseSpecs?: ReadonlyMap<string, ConfigSpec>
+  legacyTargetRevs?: ReadonlyMap<string, string>
   ctx?: ConfigAreaContext
   visibleAreas?: ReadonlySet<ConfigAreaKey>
   mayInvite?: boolean
@@ -312,7 +313,8 @@ export function buildPlan(input: BuildPlanInput): BuildPlanResult {
         targetRev: itemRev(state.area, target),
       }
       const draft: Draft = { item }
-      if (input.mode === "merge") item.reasons = [notInBlob]
+      if (state.area.createOnly) item.reasons = ["Only creates new items."]
+      else if (input.mode === "merge") item.reasons = [notInBlob]
       else if (!deleteTicks.has(`${state.area.key}\u0000${target.id}`)) item.reasons = [`${notInBlob} — tick to delete`]
       else {
         const protection = state.area.protectedFromDelete
@@ -434,6 +436,13 @@ export function buildPlan(input: BuildPlanInput): BuildPlanResult {
         continue
       }
 
+      if (area.createOnly && match.target) {
+        item.op = "unchanged"
+        item.flags = []
+        item.reasons = ["Existing item left unchanged."]
+        continue
+      }
+
       const refs = findRefs(blob.spec).map((occurrence) => {
         const resolved = resolveRef(area.key, match.ref, occurrence)
         if (resolved.resolution.kind !== "target") return resolved
@@ -456,6 +465,7 @@ export function buildPlan(input: BuildPlanInput): BuildPlanResult {
           threeWay: input.sameOrganization === true,
           override: overrides.has(key),
           baseSpec: baseSpec ? hideNames(baseSpec) : undefined,
+          legacyTargetRev: input.legacyTargetRevs?.get(`${area.key}/${match.target.id}`),
         })
         item.op = classification.op
         fields = classification.fields

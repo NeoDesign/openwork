@@ -6,11 +6,11 @@ import { getReactQueryClient } from "../../../infra/query-client";
 import { readGatewayUsageScope } from "@/app/lib/gateway-usage-scope";
 import { refreshGatewayUsageAfterCompletion } from "../../cloud/gateway-usage-refresh";
 import { gatewayUsageQueryPrefix } from "../../cloud/gateway-usage-state";
-import { mergeReplyMetadata, replyModelFromInfo } from "./reply-model";
+import { mergeReplyMetadata, replyModelFromInfo, replyStoppedFromInfo } from "./reply-model";
 import { providerCredentialScope, useProviderCredentialHealth } from "../../connections/provider-auth/credential-health";
 import { isProviderCredentialRejection } from "./session-error";
 import { closeSessionBrowserTabs } from "@/app/lib/desktop";
-import { captureAnalyticsEvent, takeTaskRunStart, taskRunQuality, observeFeatureTool, captureOnboardingEvent } from "@/app/lib/analytics";
+import { observeFeatureTool, captureOnboardingEvent } from "@/app/lib/analytics";
 import { trackTaskCompleted, trackTaskFailed } from "@/app/lib/den-telemetry";
 import { noteActivationRunCompleted } from "../../cloud/activation/use-activation";
 import { observeModelsTaskEvent } from "@/app/lib/models-task-analytics";
@@ -31,8 +31,9 @@ import {
 import {
   describeOpencodeSessionError,
   presentOpencodeSessionError,
-  sessionErrorAnalyticsProperties,
+  taskRunErrorAnalytics,
 } from "./session-error";
+import { observeTaskTurnSnapshot, observeTaskTurnTool, sessionTurnMessageId, taskTurns, taskTurnScope } from "./task-turn-analytics";
 import {
   parseDynamicToolUIPart,
   parseStructuredOutputUIPart,
@@ -74,9 +75,12 @@ import {
   SHELL_CREATED_EVENT,
   SHELL_DELETED_EVENT,
   SHELL_EXITED_EVENT,
+  SESSION_JOB_UPDATED,
   backgroundShellIdFromToolMetadata,
   readEngineShell,
+  readWorkspaceRunningJob,
   type EngineShell,
+  type WorkspaceRunningJob,
 } from "@/app/lib/background-shell-tasks";
 import {
   addBackgroundShell,
@@ -85,6 +89,7 @@ import {
   settleBackgroundShell,
   useBackgroundShellStore,
 } from "../status/background-shell-store";
+import { replaceBackgroundJob, useBackgroundJobStore } from "../status/background-job-store";
 import { FOLLOW_UP_SETTLED_EVENT, FOLLOW_UP_WAITING_EVENT } from "@/app/lib/opencode-v2-adapter";
 import {
   addWaitingFollowUp,
@@ -122,6 +127,12 @@ type MessageReconcile = {
   finished: Promise<void>;
 };
 
+type BackgroundJobRead = {
+  controller: AbortController;
+  dirty: boolean;
+  updates: Map<string, WorkspaceRunningJob | null>;
+};
+
 type SyncEntry = {
   input: SyncOptions;
   openworkToken: string;
@@ -155,6 +166,9 @@ type SyncEntry = {
   titleRecovery: SessionTitleRecovery | null;
   shellInfo: Map<string, EngineShell>;
   backgroundShellReads: Set<AbortController>;
+  backgroundJobRead: BackgroundJobRead | null;
+  deletedSessions: Set<string>;
+  unsubscribeBackgroundWork: (() => void) | null;
 };
 
 type DeltaFlushScheduler = (
@@ -338,6 +352,16 @@ export function sessionHistoryCredential(token?: string | null) {
 
 export const sessionMetadataKey = (input: Pick<SyncOptions, "workspaceId" | "baseUrl" | "openworkToken">, sessionId: string) =>
   ["react-session-metadata", input.workspaceId, input.baseUrl, sessionHistoryCredential(input.openworkToken), sessionId] as const;
+
+export const sessionJobsKey = (workspaceId: string, sessionId?: string) =>
+  sessionId ? ["react-session-jobs", workspaceId, sessionId] : ["react-session-jobs", workspaceId];
+
+async function refreshSessionJobs(workspaceId: string, sessionId?: string) {
+  const client = getReactQueryClient();
+  const queryKey = sessionJobsKey(workspaceId, sessionId);
+  await client.cancelQueries({ queryKey, fetchStatus: "fetching" });
+  await client.invalidateQueries({ queryKey });
+}
 
 export const snapshotKey = (workspaceId: string, sessionId: string) =>
   ["react-session-snapshot", workspaceId, sessionId] as const;
@@ -546,10 +570,14 @@ function partHasVisibleAssistantOutput(part: Part) {
   return partType === "tool" || partType === "file" || partType === "agent";
 }
 
-function observeAnalyticsOutput(workspaceId: string, sessionId: string, messageId: string) {
-  const role = useSessionActivityStore.getState().recordsByWorkspaceId[workspaceId]?.[sessionId]?.messageRoles[messageId];
-  if (role !== "assistant") return;
-  if (taskRunQuality.output(sessionId)) captureOnboardingEvent("onboarding_reply_received");
+function observedModel(value: unknown) {
+  const providerId = gatewayUsageProviderId(value);
+  const modelId = gatewayUsageModelId(value);
+  return providerId && modelId ? { providerId, modelId } : undefined;
+}
+
+function observeAnalyticsOutput(baseUrl: string, sessionId: string, messageId: string, text: boolean) {
+  if (taskTurns.output(taskTurnScope(baseUrl, sessionId), messageId, text)) captureOnboardingEvent("onboarding_reply_received");
 }
 
 function clearTrackedSession(input: SyncOptions, entry: SyncEntry, sessionId: string) {
@@ -597,9 +625,7 @@ function clearTrackedSession(input: SyncOptions, entry: SyncEntry, sessionId: st
     queryClient.removeQueries({ queryKey: statusKey(input.workspaceId, sessionId), exact: true });
     queryClient.removeQueries({ queryKey: todoKey(input.workspaceId, sessionId), exact: true });
   }
-  if (entry.refs <= 0 && entry.retainedSessionTimers.size === 0) {
-    disposeWorkspaceSync(syncKey(input), entry);
-  }
+  scheduleWorkspaceDisposal(entry);
 }
 
 function retainSession(input: SyncOptions, entry: SyncEntry, sessionId: string, ttlMs = retainedSessionTtlMs) {
@@ -616,8 +642,41 @@ function retainSession(input: SyncOptions, entry: SyncEntry, sessionId: string, 
   });
 }
 
+function workspaceHasBackgroundWork(entry: SyncEntry) {
+  const { workspaceId, baseUrl } = entry.input;
+  if (!isOpencodeV2BaseUrl(baseUrl)) return false;
+  const shellBook = useBackgroundShellStore.getState().booksByWorkspaceId[workspaceId];
+  const jobs = useBackgroundJobStore.getState().jobsByWorkspaceId[workspaceId] ?? [];
+  return Object.keys(shellBook?.running ?? {}).length > 0 || jobs.some(({ job }) =>
+    job.kind !== "shell" || !shellBook?.settled.includes(job.shellId));
+}
+
+function scheduleWorkspaceDisposal(entry: SyncEntry) {
+  const key = syncKey(entry.input);
+  if (syncs.get(key) !== entry || entry.refs > 0 || entry.retainedSessionTimers.size > 0 || entry.disposeTimer) return;
+  entry.disposeTimer = setTimeout(() => {
+    entry.disposeTimer = null;
+    if (entry.refs > 0 || entry.retainedSessionTimers.size > 0 || entry.backgroundJobRead || entry.backgroundShellReads.size) return;
+    if (workspaceHasBackgroundWork(entry)) {
+      if (!entry.unsubscribeBackgroundWork) {
+        const onChange = () => {
+          if (!workspaceHasBackgroundWork(entry)) scheduleWorkspaceDisposal(entry);
+        };
+        const unsubscribeJobs = useBackgroundJobStore.subscribe(onChange);
+        const unsubscribeShells = useBackgroundShellStore.subscribe(onChange);
+        entry.unsubscribeBackgroundWork = () => { unsubscribeJobs(); unsubscribeShells(); };
+      }
+      return;
+    }
+    disposeWorkspaceSync(key, entry);
+  }, workspaceSyncDisposeGraceMs);
+}
+
 function disposeWorkspaceSync(key: string, entry: SyncEntry) {
-  if (entry.refs > 0) return;
+  if (entry.refs > 0 || syncs.get(key) !== entry) return;
+  syncs.delete(key);
+  entry.unsubscribeBackgroundWork?.();
+  entry.unsubscribeBackgroundWork = null;
   if (entry.disposeTimer) {
     clearTimeout(entry.disposeTimer);
     entry.disposeTimer = null;
@@ -638,6 +697,7 @@ function disposeWorkspaceSync(key: string, entry: SyncEntry) {
   cancelMessageReconciles(entry);
   for (const controller of entry.backgroundShellReads) controller.abort();
   entry.backgroundShellReads.clear();
+  entry.backgroundJobRead?.controller.abort();
   entry.shellInfo.clear();
   entry.liveSessionIds.clear();
   entry.runActiveObservedAt.clear();
@@ -645,7 +705,13 @@ function disposeWorkspaceSync(key: string, entry: SyncEntry) {
   entry.gatewayUsageRuns.clear();
   entry.titleRecovery?.dispose();
   entry.dispose();
-  if (syncs.get(key) === entry) syncs.delete(key);
+  const { workspaceId, baseUrl } = entry.input;
+  if (isOpencodeV2BaseUrl(baseUrl) && ![...syncs.values()].some((other) =>
+    other.input.workspaceId === workspaceId && isOpencodeV2BaseUrl(other.input.baseUrl))) {
+    useBackgroundJobStore.getState().update(workspaceId, () => []);
+    useBackgroundShellStore.getState().update(workspaceId, (book) => Object.keys(book.running).length
+      ? { ...book, running: {} } : book);
+  }
 }
 
 function releaseRetainedSessionSoon(input: SyncOptions, entry: SyncEntry, sessionId: string) {
@@ -1030,7 +1096,7 @@ function applyBackgroundShellEvent(entry: SyncEntry, workspaceId: string, event:
   if (event.type === BACKGROUND_SHELL_STARTED_EVENT) {
     const id = stringField(props, "shellID");
     const sessionId = sessionIdFromProperties(props);
-    if (!id || !sessionId) return;
+    if (!id || !sessionId || entry.deletedSessions.has(sessionId)) return;
     const info = entry.shellInfo.get(id);
     const startedAt = typeof props.startedAt === "number" ? props.startedAt : Date.now();
     store.update(workspaceId, (book) => addBackgroundShell(book, {
@@ -1097,7 +1163,7 @@ async function reconcileBackgroundShells(entry: SyncEntry, scope: "all" | string
     const workspaceId = entry.input.workspaceId;
     const records = useSessionActivityStore.getState().recordsByWorkspaceId[workspaceId] ?? {};
     useBackgroundShellStore.getState().update(workspaceId, (book) => resyncBackgroundShells(book, {
-      listed,
+      listed: listed.filter((shell) => !shell.sessionID || !entry.deletedSessions.has(shell.sessionID)),
       startedAt,
       sessionIds: scope === "all" ? "all" : new Set([scope]),
       admit: (shell) => {
@@ -1109,13 +1175,72 @@ async function reconcileBackgroundShells(entry: SyncEntry, scope: "all" | string
   } catch {
   } finally {
     entry.backgroundShellReads.delete(controller);
+    scheduleWorkspaceDisposal(entry);
   }
+}
+
+export async function refreshWorkspaceRunningJobs(input: Pick<SyncOptions, "workspaceId" | "baseUrl">) {
+  if (!isOpencodeV2BaseUrl(input.baseUrl)) return;
+  const key = syncKey(input);
+  const entry = syncs.get(key);
+  if (!entry) return;
+  if (entry.backgroundJobRead) {
+    entry.backgroundJobRead.dirty = true;
+    return;
+  }
+  const controller = new AbortController();
+  const read: BackgroundJobRead = { controller, dirty: false, updates: new Map() };
+  entry.backgroundJobRead = read;
+  try {
+    do {
+      read.dirty = false;
+      read.updates.clear();
+      try {
+        const client = createClientV2(input.baseUrl, undefined, { token: entry.openworkToken });
+        const listed = unwrap(await client.listRunningWorkspaceJobs({
+          signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]),
+        }));
+        if (controller.signal.aborted) return;
+        const unchanged = listed.filter(({ sessionId, job }) => !entry.deletedSessions.has(sessionId) && !read.updates.has(job.id));
+        const updated = [...read.updates.values()].flatMap((job) => job && !entry.deletedSessions.has(job.sessionId) ? [job] : []);
+        useBackgroundJobStore.getState().update(input.workspaceId, () => [...unchanged, ...updated]);
+      } catch {
+      }
+    } while (read.dirty && !controller.signal.aborted);
+  } finally {
+    entry.backgroundJobRead = null;
+    scheduleWorkspaceDisposal(entry);
+  }
+}
+
+function applyJobUpdate(entry: SyncEntry, workspaceId: string, sessionId: string, info: unknown) {
+  if (entry.deletedSessions.has(sessionId)) return;
+  if (info && typeof info === "object" && "id" in info && typeof info.id === "string"
+    && "status" in info && typeof info.status === "string") {
+    const id = info.id;
+    const job = readWorkspaceRunningJob(info);
+    if (info.status !== "running" || job?.sessionId === sessionId) {
+      entry.backgroundJobRead?.updates.set(id, job);
+      useBackgroundJobStore.getState().update(workspaceId, (jobs) => replaceBackgroundJob(jobs, id, job));
+      return;
+    }
+  }
+  void refreshWorkspaceRunningJobs(entry.input);
 }
 
 function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent) {
   observeModelsTaskEvent(workspaceId, event);
   const queryClient = getReactQueryClient();
   const input = entry.input;
+
+  if (event.type === SESSION_JOB_UPDATED) {
+    const sessionId = sessionIdFromProperties(event.properties);
+    if (sessionId) {
+      void refreshSessionJobs(workspaceId, sessionId);
+      if (isOpencodeV2BaseUrl(input.baseUrl)) applyJobUpdate(entry, workspaceId, sessionId, eventRecord(event).info);
+    }
+    return;
+  }
 
   if (event.type === "openwork.message.refresh") {
     const sessionId = sessionIdFromProperties(event.properties);
@@ -1136,6 +1261,11 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
   }
 
   if (event.type === FOLLOW_UP_WAITING_EVENT || event.type === FOLLOW_UP_SETTLED_EVENT) {
+    const sessionId = sessionIdFromProperties(event.properties);
+    const messageId = sessionTurnMessageId(event.properties);
+    if (sessionId && messageId && event.type === FOLLOW_UP_SETTLED_EVENT) {
+      taskTurns.delivered(taskTurnScope(entry.input.baseUrl, sessionId), messageId);
+    }
     applyFollowUpDeliveryEvent(workspaceId, event);
     return;
   }
@@ -1156,6 +1286,7 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
     if (event.type === "session.execution.started") {
       entry.nativeTerminalSessions.delete(sessionId);
       applySessionRunStatus(entry, workspaceId, sessionId, { type: "busy" });
+      taskTurns.running(taskTurnScope(entry.input.baseUrl, sessionId), observedModel(event.properties), sessionTurnMessageId(event.properties));
       const usageRun = entry.gatewayUsageRuns.get(sessionId);
       if (usageRun) {
         usageRun.providerId = gatewayUsageProviderId(event.properties);
@@ -1172,18 +1303,20 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
       void reconcileSessionPermissions(entry, sessionId);
     } else if (event.type === "session.execution.succeeded") {
       entry.nativeTerminalSessions.add(sessionId);
-      applySessionRunStatus(entry, workspaceId, sessionId, idleStatus, { completed: true, terminalEvent: true });
+      applySessionRunStatus(entry, workspaceId, sessionId, idleStatus, { completed: true, terminalEvent: true, messageId: sessionTurnMessageId(event.properties) });
     } else if (event.type === "session.execution.interrupted") {
       const props = event.properties;
       const reason = props && typeof props === "object" && "reason" in props ? props.reason : undefined;
       if (reason === "user") {
         entry.nativeTerminalSessions.add(sessionId);
+        taskTurns.interrupted(taskTurnScope(entry.input.baseUrl, sessionId), sessionTurnMessageId(props));
         applySessionRunStatus(entry, workspaceId, sessionId, idleStatus, { completed: false, terminalEvent: true });
       } else {
         clearSessionRetry(entry, workspaceId, sessionId);
         entry.liveSessionIds.add(sessionId);
         scheduleActiveSessionStatusReconciliation(entry);
         void reconcileSessionPermissions(entry, sessionId);
+        void reconcileSessionQuestions(entry, sessionId);
       }
     }
     return;
@@ -1255,6 +1388,10 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
     entry.titleRecovery?.resolve(sessionId);
     useSessionActivityStore.getState().removeSession(workspaceId, sessionId);
     useBackgroundShellStore.getState().update(workspaceId, (book) => clearBackgroundShellSession(book, sessionId));
+    if (isOpencodeV2BaseUrl(input.baseUrl)) {
+      entry.deletedSessions.add(sessionId);
+      useBackgroundJobStore.getState().update(workspaceId, (jobs) => jobs.filter((job) => job.sessionId !== sessionId));
+    }
     useFollowUpDeliveryStore.getState().update(workspaceId, (book) => clearWaitingFollowUps(book, sessionId));
     historyBackgroundShellIds.delete(historyBackgroundShellKey(workspaceId, sessionId));
     useWorkbenchStore.getState().closeTab({ workspaceId, sessionId });
@@ -1268,8 +1405,12 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
     const sessionId = sessionIdFromProperties(event.properties);
     if (sessionId) {
       const sessionError = sessionErrorFromProperties(event.properties);
-      const errorPresentation = presentOpencodeSessionError(sessionError);
       const credentialRun = entry.gatewayUsageRuns.get(sessionId);
+      const failedModel = credentialRun && !credentialRun.completed && !credentialRun.failed && credentialRun.providerId && credentialRun.modelId
+        ? credentialRun : taskTurns.model(taskTurnScope(entry.input.baseUrl, sessionId));
+      const errorPresentation = presentOpencodeSessionError(sessionError, undefined, {
+        providerID: failedModel?.providerId, modelID: failedModel?.modelId,
+      });
       if (credentialRun) {
         credentialRun.failed = true;
         if (credentialRun.providerId && isProviderCredentialRejection(sessionError)) {
@@ -1278,21 +1419,15 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
       }
       if (errorPresentation.gatewayUsage) void queryClient.invalidateQueries({ queryKey: gatewayUsageQueryPrefix });
       const errorText = describeOpencodeSessionError(sessionError);
-      const runStartedAt = takeTaskRunStart(sessionId);
-      if (runStartedAt !== null) {
-        captureAnalyticsEvent("task_run_errored", {
-          ...sessionErrorAnalyticsProperties(errorPresentation.kind, {
-            providerId: credentialRun?.providerId ?? taskRunQuality.model(sessionId)?.providerId,
-            modelId: credentialRun?.modelId ?? taskRunQuality.model(sessionId)?.modelId,
-          }),
-          ...taskRunQuality.finish(sessionId),
-          duration_ms: Date.now() - runStartedAt,
+      const terminal = taskTurns.fail(taskTurnScope(entry.input.baseUrl, sessionId),
+        (model, routeModel) => taskRunErrorAnalytics(sessionError, errorPresentation, model, routeModel), {
+          messageId: sessionTurnMessageId(event.properties), aborted: errorPresentation.kind === "aborted",
         });
-        trackTaskFailed(sessionId, Date.now() - runStartedAt);
-      }
+      if (terminal?.outcome === "errored") trackTaskFailed(sessionId, terminal.duration);
       notifyDesktopEvent({ type: "task.failed", sessionId, errorText });
       useSessionActivityStore.getState().setError(workspaceId, sessionId, errorText);
       stopTrackingLiveSession(entry, sessionId);
+      void reconcileSessionQuestions(entry, sessionId);
       if (isTrackedSession(entry, sessionId)) {
         flushSessionDeltas(entry, workspaceId, sessionId);
         void refreshSessionTodos(workspaceId, sessionId);
@@ -1342,7 +1477,7 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
     const permission = event.properties as PermissionRequest;
     if (!permission?.id || !permission.sessionID) return;
     if (queryClient.getQueryData<string[]>(settledPermissionsKey(workspaceId, permission.sessionID))?.includes(permission.id)) return;
-    taskRunQuality.permission(permission.sessionID, permission.id);
+    taskTurns.permission(taskTurnScope(entry.input.baseUrl, permission.sessionID), permission.id);
     notifyDesktopEvent({
       type: "permission.asked",
       sessionId: permission.sessionID,
@@ -1365,7 +1500,7 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
     const permission = event.properties as PermissionV2Request;
     if (!permission?.id || !permission.sessionID) return;
     if (queryClient.getQueryData<string[]>(settledPermissionsKey(workspaceId, permission.sessionID))?.includes(permission.id)) return;
-    taskRunQuality.permission(permission.sessionID, permission.id);
+    taskTurns.permission(taskTurnScope(entry.input.baseUrl, permission.sessionID), permission.id);
     notifyDesktopEvent({
       type: "permission.asked",
       sessionId: permission.sessionID,
@@ -1395,6 +1530,10 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
     const question = event.properties as QuestionRequest;
     if (!question?.id || !question.sessionID) return;
     if (queryClient.getQueryData<string[]>(settledQuestionsKey(workspaceId, question.sessionID))?.includes(question.id)) return;
+    if (question.tool && isOrphanedInteraction(question.tool, terminalTranscriptCallIds(workspaceId, question.sessionID))) {
+      settleQuestionState(workspaceId, question.sessionID, question.id);
+      return;
+    }
     notifyDesktopEvent({
       type: "question.asked",
       sessionId: question.sessionID,
@@ -1428,6 +1567,9 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
     if (!info?.id || !info.sessionID || (info.role !== "user" && info.role !== "assistant" && info.role !== "system")) {
       return;
     }
+    const scope = taskTurnScope(entry.input.baseUrl, info.sessionID);
+    if (info.role === "user") taskTurns.user(scope, info.id);
+    if (info.role === "assistant") taskTurns.assistant(scope, info.id, info.parentID, observedModel(info));
     const usageRun = entry.gatewayUsageRuns.get(info.sessionID);
     if (usageRun && info.role === "assistant") {
       usageRun.providerId = gatewayUsageProviderId(info) ?? usageRun.providerId;
@@ -1458,6 +1600,7 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
         ...(typeof completed === "number" ? { completed } : {}),
         ...(typeof info.parentID === "string" ? { parentID: info.parentID } : {}),
         ...(replyModelFromInfo(info) ? { replyModel: replyModelFromInfo(info) } : {}),
+        ...(replyStoppedFromInfo(info) ? { stopped: true } : {}),
       } },
       parts: [],
     } satisfies UIMessage;
@@ -1497,6 +1640,8 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
   if (event.type === "message.removed") {
     const props = (event.properties ?? {}) as { sessionID?: string; messageID?: string };
     if (!props.sessionID || !props.messageID) return;
+    const scope = taskTurnScope(entry.input.baseUrl, props.sessionID);
+    if (taskTurns.hasMessage(scope, props.messageID)) taskTurns.interrupted(scope, props.messageID);
     if (!isTrackedSession(entry, props.sessionID)) return;
     cancelMessageReconciles(entry, props.sessionID);
     const fullKey = snapshotKey(workspaceId, props.sessionID);
@@ -1525,9 +1670,9 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
     const props = (event.properties ?? {}) as { part?: Part };
     const part = props.part;
     if (!part?.sessionID || !part.messageID) return;
-    if (part.type === "tool") taskRunQuality.tool(part.sessionID, part.callID);
+    if (part.type === "tool") observeTaskTurnTool(taskTurnScope(entry.input.baseUrl, part.sessionID), part);
     if (partHasVisibleAssistantOutput(part)) {
-      observeAnalyticsOutput(workspaceId, part.sessionID, part.messageID);
+      observeAnalyticsOutput(entry.input.baseUrl, part.sessionID, part.messageID, part.type === "text");
       clearSessionRetry(entry, workspaceId, part.sessionID);
       useSessionActivityStore.getState().markAssistantOutput(workspaceId, part.sessionID, part.messageID);
     }
@@ -1579,7 +1724,7 @@ function applyEvent(entry: SyncEntry, workspaceId: string, event: OpencodeEvent)
       delta?: string;
     };
     if (!props.sessionID || !props.messageID || !props.partID || typeof props.delta !== "string" || !props.delta) return;
-    observeAnalyticsOutput(workspaceId, props.sessionID, props.messageID);
+    observeAnalyticsOutput(entry.input.baseUrl, props.sessionID, props.messageID, props.field === "text" && Boolean(props.delta.trim()));
     const activity = useSessionActivityStore.getState();
     if (activity.recordsByWorkspaceId[workspaceId]?.[props.sessionID]?.runActive) {
       clearSessionRetry(entry, workspaceId, props.sessionID);
@@ -1700,6 +1845,7 @@ function startSync(input: SyncOptions, entry: SyncEntry) {
     },
     onConnected: (signal) => {
       if (isOpencodeV2BaseUrl(input.baseUrl)) {
+        void refreshSessionJobs(input.workspaceId);
         for (const sessionId of new Set([...entry.trackedSessionRefs.keys(), ...entry.retainedSessionTimers.keys()])) {
           reconcileSessionMessages(entry, sessionId);
         }
@@ -1730,6 +1876,7 @@ function applySessionRunStatus(
     source?: SessionStatusSource;
     terminalEvent?: boolean;
     completed?: boolean;
+    messageId?: string;
   } = {},
 ) {
   const snapshotStartedAt = options.snapshotStartedAt;
@@ -1765,6 +1912,7 @@ function applySessionRunStatus(
   }
   const observedAt = perfNow();
   if (live) {
+    if (!v2 && !wasTrackedLive) taskTurns.running(taskTurnScope(entry.input.baseUrl, sessionId));
     trackLiveSession(entry, sessionId, status, options.source ?? "stream");
   } else {
     entry.liveSessionIds.delete(sessionId);
@@ -1774,19 +1922,15 @@ function applySessionRunStatus(
   const tracked = isTrackedSession(entry, sessionId);
   if (tracked || v2) getReactQueryClient().setQueryData(statusKey(workspaceId, sessionId), status);
   if (!live) {
-    const runStartedAt = taskRunQuality.isStopping(sessionId) || !(options.completed ?? !v2)
-      ? null : takeTaskRunStart(sessionId);
-    if (runStartedAt !== null && (options.completed ?? !v2)) {
-      captureAnalyticsEvent("task_run_completed", {
-        ...taskRunQuality.finish(sessionId, true),
-        duration_ms: Date.now() - runStartedAt,
-      });
-      trackTaskCompleted(sessionId, Date.now() - runStartedAt);
-      noteActivationRunCompleted(sessionId, Date.now() - runStartedAt);
+    const terminal = (options.completed ?? !v2) && (wasLive || options.terminalEvent)
+      ? taskTurns.complete(taskTurnScope(entry.input.baseUrl, sessionId), options.messageId) : null;
+    if (terminal) {
+      trackTaskCompleted(sessionId, terminal.duration);
+      noteActivationRunCompleted(sessionId, terminal.duration);
       notifyDesktopEvent({ type: "task.completed", sessionId });
       entry.titleRecovery?.observe(sessionId);
     }
-    const shouldRecordTerminal = wasLive || runStartedAt !== null;
+    const shouldRecordTerminal = wasLive || terminal !== null;
     const shouldConvergeTerminal = shouldRecordTerminal || options.terminalEvent === true;
     if (shouldConvergeTerminal && (options.completed ?? !v2)) {
       const usageRun = entry.gatewayUsageRuns.get(sessionId) ?? newGatewayUsageRun(`${workspaceId}:${sessionId}:terminal:${entry.nativeSequenceBySession.get(sessionId)?.sequence ?? "unknown"}`);
@@ -1802,6 +1946,10 @@ function applySessionRunStatus(
       }
     }
     if (shouldConvergeTerminal) void reconcileSessionPermissions(entry, sessionId);
+    if (shouldConvergeTerminal || (options.source === "stream"
+      && getReactQueryClient().getQueryData<PendingQuestion[]>(questionKey(workspaceId, sessionId))?.length)) {
+      void reconcileSessionQuestions(entry, sessionId);
+    }
     if (tracked && shouldConvergeTerminal) void refreshSessionTodos(workspaceId, sessionId);
     if (tracked && shouldConvergeTerminal) {
       flushSessionDeltas(entry, workspaceId, sessionId);
@@ -1901,8 +2049,11 @@ async function reconcileSessionMessages(entry: SyncEntry, sessionId: string, mes
   return read.finished;
 }
 
-async function reconcileSessionQuestions(entry: SyncEntry, sessionId: string) {
-  if (!isOpencodeV2BaseUrl(entry.input.baseUrl)) return;
+async function listLegacyQuestions(entry: SyncEntry, signal: AbortSignal) {
+  return unwrap(await createSyncClient(entry.input.baseUrl, entry.openworkToken).question.list(undefined, { signal }));
+}
+
+async function reconcileSessionQuestions(entry: SyncEntry, sessionId: string, readLegacy?: () => Promise<QuestionRequest[]>) {
   entry.questionReconciles.get(sessionId)?.abort();
   const controller = new AbortController();
   entry.questionReconciles.set(sessionId, controller);
@@ -1910,8 +2061,11 @@ async function reconcileSessionQuestions(entry: SyncEntry, sessionId: string) {
   const snapshotStartedAt = Date.now();
   const snapshotRevision = getReactQueryClient().getQueryState(questionKey(workspaceId, sessionId))?.dataUpdateCount ?? 0;
   try {
-    const questions = unwrap(await createClientV2(entry.input.baseUrl, undefined, { token: entry.openworkToken })
-      .listSessionQuestions({ sessionID: sessionId }, { signal: AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]) }));
+    const signal = AbortSignal.any([controller.signal, AbortSignal.timeout(10_000)]);
+    const questions = isOpencodeV2BaseUrl(entry.input.baseUrl)
+      ? unwrap(await createClientV2(entry.input.baseUrl, undefined, { token: entry.openworkToken })
+        .listSessionQuestions({ sessionID: sessionId }, { signal }))
+      : await (readLegacy?.() ?? listLegacyQuestions(entry, signal));
     if (controller.signal.aborted || syncs.get(syncKey(entry.input)) !== entry) return;
     seedQuestionState(workspaceId, sessionId, questions, { snapshotStartedAt, snapshotRevision });
   } catch {
@@ -1959,11 +2113,14 @@ async function reconcileSessionRunStatuses(
   const sequenceRevision = entry.nativeSequenceRevision;
   const workspaceRecordsOwned = !hasActiveOtherEngineSync(entry);
   if (source === "connect-reconcile") {
+    void refreshWorkspaceRunningJobs(input);
     const records = useSessionActivityStore.getState().recordsByWorkspaceId[input.workspaceId] ?? {};
     const candidates = workspaceRecordsOwned ? Object.keys(records) : [];
+    let legacyQuestions: Promise<QuestionRequest[]> | undefined;
+    const readLegacy = () => legacyQuestions ??= listLegacyQuestions(entry, AbortSignal.any([signal, AbortSignal.timeout(10_000)]));
     for (const sessionId of new Set([...candidates, ...entry.trackedSessionRefs.keys(), ...entry.retainedSessionTimers.keys()])) {
       void reconcileSessionPermissions(entry, sessionId);
-      void reconcileSessionQuestions(entry, sessionId);
+      void reconcileSessionQuestions(entry, sessionId, readLegacy);
       void refreshSessionTodos(input.workspaceId, sessionId);
     }
   }
@@ -2103,6 +2260,8 @@ export function ensureWorkspaceSessionSync(input: SyncOptions) {
       clearTimeout(existing.disposeTimer);
       existing.disposeTimer = null;
     }
+    existing.unsubscribeBackgroundWork?.();
+    existing.unsubscribeBackgroundWork = null;
     retainListener(existing.sessionCreatedListeners, input.onSessionCreated);
     retainListener(existing.sessionUpdatedListeners, input.onSessionUpdated);
     retainListener(existing.sessionDeletedListeners, input.onSessionDeleted);
@@ -2145,6 +2304,9 @@ export function ensureWorkspaceSessionSync(input: SyncOptions) {
     titleRecovery: null,
     shellInfo: new Map(),
     backgroundShellReads: new Set(),
+    backgroundJobRead: null,
+    deletedSessions: new Set(),
+    unsubscribeBackgroundWork: null,
   };
   created.titleRecovery = createSessionTitleRecovery({
     fetch: async (sessionId) => {
@@ -2199,16 +2361,14 @@ function releaseWorkspaceSessionSync(input: SyncOptions) {
   releaseListener(existing.sessionStatusListeners, input.onSessionStatus);
   existing.refs = Math.max(0, existing.refs - 1);
   if (existing.refs > 0) return;
+  if (hasActiveOtherEngineSync(existing)) {
+    disposeWorkspaceSync(key, existing);
+    return;
+  }
   for (const sessionId of existing.liveSessionIds) {
     if (!isTrackedSession(existing, sessionId)) retainSession(input, existing, sessionId);
   }
-  if (existing.retainedSessionTimers.size > 0 || existing.disposeTimer) return;
-  existing.disposeTimer = setTimeout(() => {
-    existing.disposeTimer = null;
-    if (existing.refs === 0 && existing.retainedSessionTimers.size === 0) {
-      disposeWorkspaceSync(key, existing);
-    }
-  }, workspaceSyncDisposeGraceMs);
+  scheduleWorkspaceDisposal(existing);
 }
 
 export function seedSessionStatus(
@@ -2298,6 +2458,9 @@ export function seedSessionState(
   let incoming = projected;
   for (const entry of syncs.values()) {
     if (entry.input.workspaceId !== workspaceId) continue;
+    if (!options.preview && (!options.engine || syncEngine(entry.input.baseUrl) === options.engine)) {
+      observeTaskTurnSnapshot(entry.input.baseUrl, snapshot);
+    }
     flushSessionDeltas(entry, workspaceId, snapshot.session.id);
     if (entry.pendingDeltas.size === 0) continue;
     for (let messageIndex = 0; messageIndex < incoming.length; messageIndex += 1) {
@@ -2489,21 +2652,19 @@ export function __createWorkspaceSessionSyncForTest(input: SyncOptions) {
     titleRecovery: null,
     shellInfo: new Map(),
     backgroundShellReads: new Set(),
+    backgroundJobRead: null,
+    deletedSessions: new Set(),
+    unsubscribeBackgroundWork: null,
   });
   return () => {
     const entry = syncs.get(key);
-    if (entry) {
-      for (const { timer } of entry.retainedSessionTimers.values()) clearTimeout(timer);
-      if (entry.statusReconcileTimer) clearTimeout(entry.statusReconcileTimer);
-      entry.statusReconcileAbort?.abort();
-      for (const controller of entry.permissionReconciles.values()) controller.abort();
-      for (const controller of entry.questionReconciles.values()) controller.abort();
-      cancelMessageReconciles(entry);
-      for (const controller of entry.backgroundShellReads) controller.abort();
-    }
-    syncs.delete(key);
+    if (!entry) return;
+    entry.refs = 0;
+    disposeWorkspaceSync(key, entry);
   };
 }
+
+export { releaseWorkspaceSessionSync as __releaseWorkspaceSessionSyncForTest };
 
 export function __applySessionSyncEventForTest(input: SyncOptions, event: OpencodeEvent) {
   const entry = syncs.get(syncKey(input));

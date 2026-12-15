@@ -84,6 +84,7 @@ export type CloudProviderSyncStatusProvider = {
 export type CloudProviderSyncSkippedProvider = {
   cloudProviderId: string;
   providerId: string;
+  sourceProviderId?: string;
   name: string;
   reason: "missing_credentials" | "needs_key" | "member_auth_required" | "org_credential_missing" | "no_accessible_models";
   credentialSetId?: string;
@@ -195,10 +196,12 @@ type CloudProviderSyncPendingSession = {
   promise: Promise<void>;
 };
 
+type CloudProviderReloadOutcome = RolloverOutcome | { action: "deferred" };
+
 export type CloudProviderSyncOptions = {
   config: ServerConfig;
   env: EnvService;
-  reloadEngine: () => Promise<RolloverOutcome>;
+  reloadEngine: () => Promise<CloudProviderReloadOutcome>;
   engineBusy?: () => Promise<boolean>;
   fetchImpl?: typeof globalThis.fetch;
   logger?: CloudProviderSyncLogger;
@@ -719,9 +722,15 @@ function prepareMaterialization(
   const skipped: CloudProviderSyncSkippedProvider[] = [];
   const availableLocalEnvNames = [...localEnvNames];
   for (const provider of providers) {
+    const sourceProviderId = provider.providerId.trim();
+    const skippedProvider = {
+      cloudProviderId: provider.id,
+      providerId: runtimeProviderId(provider),
+      ...(sourceProviderId ? { sourceProviderId } : {}),
+    };
     for (const request of provider.authorizationRequests ?? []) {
       skipped.push({
-        cloudProviderId: provider.id, providerId: runtimeProviderId(provider),
+        ...skippedProvider,
         credentialSetId: request.credentialSetId, name: `${provider.name} / ${request.name}`,
         reason: "member_auth_required",
         ...(request.models === undefined ? {} : { models: request.models }),
@@ -729,8 +738,7 @@ function prepareMaterialization(
     }
     if (provider.memberCredentialState && provider.memberCredentialState !== "active") {
       skipped.push({
-        cloudProviderId: provider.id,
-        providerId: runtimeProviderId(provider),
+        ...skippedProvider,
         name: provider.name,
         reason: "needs_key",
       });
@@ -738,8 +746,7 @@ function prepareMaterialization(
     }
     if (provider.source === gatewayProviderSource && provider.models.length === 0) {
       if (!provider.authorizationRequests?.length) skipped.push({
-        cloudProviderId: provider.id,
-        providerId: runtimeProviderId(provider),
+        ...skippedProvider,
         name: provider.name,
         reason: provider.credentialStatus === "member_auth_required" ? "member_auth_required" : provider.credentialStatus === "org_credential_missing" ? "org_credential_missing" : "no_accessible_models",
       });
@@ -755,8 +762,7 @@ function prepareMaterialization(
         );
     if (envNames.length > 0 && !primaryCredentialName) {
       skipped.push({
-        cloudProviderId: provider.id,
-        providerId: runtimeProviderId(provider),
+        ...skippedProvider,
         name: provider.name,
         reason: "missing_credentials",
       });
@@ -855,7 +861,7 @@ function configuredReloadRetryMs(): number {
 export class CloudProviderSync {
   private readonly config: ServerConfig;
   private readonly env: EnvService;
-  private readonly reloadEngine: () => Promise<RolloverOutcome>;
+  private readonly reloadEngine: () => Promise<CloudProviderReloadOutcome>;
   private readonly engineBusy?: () => Promise<boolean>;
   private readonly fetchImpl: typeof globalThis.fetch;
   private readonly logger?: CloudProviderSyncLogger;
@@ -874,6 +880,7 @@ export class CloudProviderSync {
   private importedAtByCloudProviderId = new Map<string, number>();
   private autoRouter: { contextKey: string; connect: AutoRouterConnect | null } | null = null;
   private reloadPending = false;
+  private reloadRevision = 0;
   private queue: Promise<void> = Promise.resolve();
   private contextGeneration = 0;
   private pendingSession: CloudProviderSyncPendingSession | null = null;
@@ -933,6 +940,7 @@ export class CloudProviderSync {
       this.session = session;
       this.bridgeSession = session;
       this.startInterval();
+      if (this.reloadPending) this.scheduleReloadRetry();
       void this.run("den_session_updated");
       return Promise.resolve();
     }
@@ -960,6 +968,7 @@ export class CloudProviderSync {
       this.bridgeSession = session;
       this.suspended = false;
       this.startInterval();
+      if (this.reloadPending) this.scheduleReloadRetry();
       void this.run("den_session_updated");
     });
     const pending = { contextKey, promise };
@@ -1000,6 +1009,7 @@ export class CloudProviderSync {
     this.session = null;
     this.bridgeSession = null;
     this.stopInterval();
+    this.stopReloadRetry();
     const trailing = this.trailingRun;
     this.trailingRun = null;
     trailing?.resolve({ status: "no_session" });
@@ -1083,8 +1093,18 @@ export class CloudProviderSync {
   }
 
   markReloadPending(): void {
+    this.reloadRevision += 1;
     this.reloadPending = true;
     this.scheduleReloadRetry();
+  }
+
+  private async attemptEngineReload(): Promise<CloudProviderReloadOutcome> {
+    const revision = this.reloadRevision;
+    const outcome = await this.reloadEngine();
+    if (revision === this.reloadRevision && outcome.action !== "deferred" && rolloverOutcomeApplied(outcome)) {
+      this.reloadPending = false;
+    }
+    return outcome;
   }
 
   private enqueue<T>(operation: () => Promise<T>): Promise<T> {
@@ -1185,12 +1205,11 @@ export class CloudProviderSync {
           return;
         }
         try {
-          const outcome = await this.reloadEngine();
-          if (!rolloverOutcomeApplied(outcome)) {
+          await this.attemptEngineReload();
+          if (this.reloadPending) {
             this.scheduleReloadRetry();
             return;
           }
-          this.reloadPending = false;
           if (this.session && this.lastRun?.status === "failed") {
             this.lastRun = {
               at: new Date().toISOString(),
@@ -1199,11 +1218,9 @@ export class CloudProviderSync {
             };
           }
         } catch (error) {
-          if (this.session) {
-            const message = error instanceof Error ? error.message : "cloud_provider_engine_reload_failed";
-            this.lastRun = { at: new Date().toISOString(), status: "failed", message };
-            this.logger?.warn("cloud provider engine reload retry failed", { message });
-          }
+          const message = error instanceof Error ? error.message : "cloud_provider_engine_reload_failed";
+          if (this.session) this.lastRun = { at: new Date().toISOString(), status: "failed", message };
+          this.logger?.warn("cloud provider engine reload retry failed", { message });
           this.scheduleReloadRetry();
         }
       });
@@ -1386,16 +1403,13 @@ export class CloudProviderSync {
         this.scheduleReloadRetry();
       } else {
         try {
-          const outcome = await this.reloadEngine();
-          if (rolloverOutcomeApplied(outcome)) {
-            this.reloadPending = false;
-          } else if (outcome.action === "coalesced") {
-            reloadDeferred = true;
-            this.scheduleReloadRetry();
-          } else {
+          const outcome = await this.attemptEngineReload();
+          if (outcome.action === "skipped") {
             reloadError = new Error(`cloud_provider_engine_reload_skipped: ${outcome.reason}`);
-            this.scheduleReloadRetry();
+          } else {
+            reloadDeferred = this.reloadPending;
           }
+          if (this.reloadPending) this.scheduleReloadRetry();
         } catch (error) {
           reloadError = error;
           this.scheduleReloadRetry();
@@ -1528,9 +1542,8 @@ export class CloudProviderSync {
       this.scheduleReloadRetry();
     } else if (this.reloadPending) {
       try {
-        const outcome = await this.reloadEngine();
-        if (rolloverOutcomeApplied(outcome)) this.reloadPending = false;
-        else this.scheduleReloadRetry();
+        await this.attemptEngineReload();
+        if (this.reloadPending) this.scheduleReloadRetry();
       } catch (error) {
         reloadError = error;
         this.scheduleReloadRetry();

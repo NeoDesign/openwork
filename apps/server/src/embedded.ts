@@ -39,6 +39,7 @@ import { resolveOpencodeModelsUrl } from "./opencode-models-url.js";
 import type { LocalManagedMcpVaultKeyProvider, ServerConfig } from "./types.js";
 
 export type EmbeddedServerOptions = CliArgs & {
+  desktopWorkspaceMcpApps?: boolean;
   manageOpencode?: boolean;
   opencodeBin?: string;
   opencodeCwd?: string;
@@ -47,6 +48,7 @@ export type EmbeddedServerOptions = CliArgs & {
   resumeInterruptedTasks?: boolean;
   anonymousInference?: ServerConfig["anonymousInference"];
   trustedDenOrigin?: string;
+  onDesktopUpdateModeAnswered?: ServerConfig["onDesktopUpdateModeAnswered"];
   engineSystemProxyEnv?: ServerConfig["engineSystemProxyEnv"];
   freshInstallEngine?: ServerConfig["freshInstallEngine"];
   engineAutoUpgrade?: boolean;
@@ -65,9 +67,11 @@ export type EmbeddedServerHandle = {
 export async function startEmbeddedServer(options: EmbeddedServerOptions): Promise<EmbeddedServerHandle> {
   const config = await resolveServerConfig(options);
   config.localManagedMcpVaultKey = options.localManagedMcpVaultKey;
+  config.desktopWorkspaceMcpApps = options.desktopWorkspaceMcpApps;
   config.driveFileApproval = options.driveFileApproval;
   config.anonymousInference = options.anonymousInference;
   config.trustedDenOrigin = options.trustedDenOrigin;
+  config.onDesktopUpdateModeAnswered = options.onDesktopUpdateModeAnswered;
   config.engineSystemProxyEnv = options.engineSystemProxyEnv;
   config.freshInstallEngine = options.freshInstallEngine;
   if (options.engineAutoUpgrade !== undefined) {

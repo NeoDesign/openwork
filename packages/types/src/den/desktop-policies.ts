@@ -409,8 +409,29 @@ export const desktopBrowserUploadPermissionsSchema = z.object({
   memberId: z.string().min(1).max(255),
 }).meta({ ref: "DenDesktopBrowserUploadPermissions" });
 
+export const desktopManagedOpencodeConfigSchema = z.object({
+  name: z.string().min(1).max(64),
+  hash: z.string().regex(/^[a-f0-9]{64}$/),
+  version: z.number().int().min(1),
+  source: z.string().min(1).max(255),
+  config: z.record(z.string(), z.unknown()),
+  locked: z.boolean().optional(),
+}).meta({ ref: "DenDesktopManagedOpencodeConfig" });
+
+export type DesktopManagedOpencodeConfig = z.infer<typeof desktopManagedOpencodeConfigSchema>;
+
+export const desktopUpdateModeSchema = z.enum(["in_app", "managed"]);
+export type DesktopUpdateMode = z.infer<typeof desktopUpdateModeSchema>;
+
+export const desktopUpdatePolicySchema = z.object({
+  mode: desktopUpdateModeSchema,
+  organizationId: z.string().min(1).max(255),
+  memberId: z.string().min(1).max(255),
+});
+
 export const desktopConfigSchema = desktopPolicyValueSchema
   .extend({
+    desktopUpdatePolicy: desktopUpdatePolicySchema.optional(),
     execution: effectiveDesktopExecutionPolicySchema.optional(),
     allowedDesktopVersions: z
       .array(z.string().trim().min(1).max(32))
@@ -430,8 +451,10 @@ export const desktopConfigSchema = desktopPolicyValueSchema
     onboardingPrompts: onboardingPromptsSchema.optional(),
     onboardingPromptDescriptions: onboardingPromptDescriptionsSchema.optional(),
     agentPermissions: desktopAgentPermissionsSchema.optional(),
+    privateValueLayers: z.unknown().optional(),
     browserUploadPermissions: desktopBrowserUploadPermissionsSchema.optional(),
     fileSendPermissions: desktopBrowserUploadPermissionsSchema.optional(),
+    managedOpencodeConfig: desktopManagedOpencodeConfigSchema.optional(),
     defaultModel: desktopConfigDefaultModelSchema.optional(),
   })
   .meta({ ref: "DenDesktopConfig" });
@@ -809,6 +832,7 @@ function normalizeBrandAccentColor(value: unknown): BrandAccentColor | undefined
 export function normalizeDesktopConfig(value: unknown): DesktopConfig {
   const policy = normalizeDesktopPolicyValue(value);
   const raw = isRecord(value) ? value : null;
+  const desktopUpdatePolicy = desktopUpdatePolicySchema.safeParse(raw?.desktopUpdatePolicy);
   const allowedDesktopVersions = normalizeAllowedDesktopVersions(
     raw?.allowedDesktopVersions,
   );
@@ -832,10 +856,12 @@ export function normalizeDesktopConfig(value: unknown): DesktopConfig {
   const browserUploadPermissions = desktopBrowserUploadPermissionsSchema.safeParse(raw?.browserUploadPermissions);
   const fileSendPermissions = desktopBrowserUploadPermissionsSchema.safeParse(raw?.fileSendPermissions);
   const defaultModel = desktopConfigDefaultModelSchema.safeParse(raw?.defaultModel);
+  const managedOpencodeConfig = desktopManagedOpencodeConfigSchema.safeParse(raw?.managedOpencodeConfig);
 
   return {
     ...policy,
     ...(execution !== undefined ? { execution } : {}),
+    ...(desktopUpdatePolicy.success ? { desktopUpdatePolicy: desktopUpdatePolicy.data } : {}),
     ...(allowedDesktopVersions !== undefined ? { allowedDesktopVersions } : {}),
     ...(brandAppName !== undefined ? { brandAppName } : {}),
     ...(brandLogoUrl !== undefined ? { brandLogoUrl } : {}),
@@ -851,9 +877,11 @@ export function normalizeDesktopConfig(value: unknown): DesktopConfig {
     ...(typeof raw?.removeOpencodeZen === "boolean" ? { removeOpencodeZen: raw.removeOpencodeZen } : {}),
     ...(onboardingPromptConfig !== undefined ? onboardingPromptConfig : {}),
     ...(agentPermissions.success ? { agentPermissions: agentPermissions.data } : {}),
+    ...(raw && Object.hasOwn(raw, "privateValueLayers") ? { privateValueLayers: raw.privateValueLayers } : {}),
     ...(browserUploadPermissions.success ? { browserUploadPermissions: browserUploadPermissions.data } : {}),
     ...(fileSendPermissions.success ? { fileSendPermissions: fileSendPermissions.data } : {}),
     ...(defaultModel.success ? { defaultModel: defaultModel.data } : {}),
+    ...(managedOpencodeConfig.success ? { managedOpencodeConfig: managedOpencodeConfig.data } : {}),
   };
 }
 

@@ -4,6 +4,7 @@ import type {
   ConfigApplyFailure,
   ConfigApplyStep,
   ConfigAreaKey,
+  ConfigBlobItem,
   ConfigDeployment,
   ConfigFieldChange,
   ConfigSpec,
@@ -25,6 +26,7 @@ export type ConfigAreaContext = {
   actor: ConfigActor
   deployment: ConfigDeployment
   features: FeatureMap
+  importSource?: { instanceId: string; organizationId: string; changeRequestId?: string }
 }
 
 export type ConfigItem = {
@@ -46,6 +48,7 @@ export type ConfigApplyOp =
       kind: "create"
       item: ResolvedConfigItem
       preferredId?: string
+      newlyCreatedRefPaths?: string[]
     }
   | {
       kind: "update"
@@ -62,6 +65,8 @@ export type ConfigApplyResult = {
   warnings?: string[]
   steps?: ConfigApplyStep[]
 }
+
+export class ConfigCreateSkipped extends Error {}
 
 export class ConfigApplyItemError extends Error {
   readonly failure: ConfigApplyFailure
@@ -102,7 +107,12 @@ export type ConfigArea = {
   managePermission: PermissionKey
   tables: string[]
   naturalKeys: ConfigNaturalKey[]
+  referenceKey?: (item: ConfigItem) => string | null
   assignedKeys?: boolean
+  createOnly?: boolean
+  ownsImportAlias?: boolean
+  checksOwnRefs?: boolean
+  identityOnly?: (item: ConfigItem) => boolean
   similarity?: ConfigSimilarity
   secretFields: string[]
   redactCredentials?: (spec: ConfigSpec) => { spec: ConfigSpec; problems: string[] }
@@ -114,6 +124,7 @@ export type ConfigArea = {
   requiredRefs?: string[]
   informationalName?: boolean
   comparableSpec?: (spec: ConfigSpec) => ConfigSpec
+  legacyItemRev?: (item: Pick<ConfigBlobItem, "name" | "key" | "spec">) => string | null
   cosmeticFields?: string[]
   uniqueFields?: Array<{ label: string; get: (item: ConfigItem | ResolvedConfigItem) => string | null }>
   uniqueAmongCreates?: Array<{ label: string; get: (item: ConfigItem | ResolvedConfigItem) => string | null }>

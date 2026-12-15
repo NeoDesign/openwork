@@ -285,7 +285,7 @@ before.
 ## Backups and restore
 
 `.github/workflows/celld-backup.yml` copies the whole bucket (celld cells under `fleet/`, kept files under
-`sessions/`, not `ci/`) once a day into `s3://$CELLD_BACKUP_BUCKET/snapshots/<UTC time>/`, with a `_snapshot.json`
+`sessions/`, artifact storage's own fleet under `artifact-storage/`, not `ci/`) once a day into `s3://$CELLD_BACKUP_BUCKET/snapshots/<UTC time>/`, with a `_snapshot.json`
 recording object counts. The backup bucket's lifecycle rule deletes snapshots after 15 days, which bounds how long a
 deleted conversation survives in backups. Configure it on the `celld-backup` environment: secrets
 `CELLD_BACKUP_R2_ACCESS_KEY_ID` / `CELLD_BACKUP_R2_SECRET_ACCESS_KEY` (an R2 token that reads the live bucket and
@@ -298,12 +298,19 @@ A snapshot is copied from a running fleet, so it is consistent per object, not a
    (`aws s3 sync s3://<backup>/snapshots/<time>/fleet s3://<live>/fleet --delete`, same for `sessions`).
 3. Start the nodes. Cells restore from the restored change chains; writes after the snapshot are lost.
 
+Artifact storage (`ee/apps/artifact-storage-cell`) is a second fleet on the same bucket, under `artifact-storage/`,
+served by its own nodes. Restore it the same way and separately: stop its nodes, sync the snapshot's
+`artifact-storage` over the live prefix, start them. Den's registry of which artifacts have saved data is in Den's
+database, not in the bucket, so an artifact deleted after the snapshot stays deleted in Den even though its database
+is back in the bucket. This restore has not been rehearsed yet.
+
 Rehearse a restore into a throwaway bucket prefix before relying on it.
 
 ### A lost ownership record
 
 Each cell's ownership record, `fleet/cells/<cell>/own.json`, must stay in the bucket for the life of the cell; celld
-never deletes it. If it is gone while the cell's LTX remains, celld ≥ 0.6.3 refuses the cell (requests for it fail and
+never deletes it. The same holds for artifact storage's cells under `artifact-storage/cells/`, which the daily backup
+checks too; read `fleet/` below as that fleet's prefix. If it is gone while the cell's LTX remains, celld ≥ 0.6.3 refuses the cell (requests for it fail and
 nodes log `celld ownership record lost`) instead of starting it with an empty database. The daily backup fails with
 "celld ownership record lost" and saves the list of such cells to the backup bucket under `reports/` (its public
 run log only counts them). Find what deleted the record (a lifecycle rule, a script) and stop
@@ -360,6 +367,53 @@ Verified against celld v0.6.2 and v0.6.3 (`crates/celld/storage.rs` `authorize_s
   - In backups: the daily snapshot copies, deleted after 15 days by the backup bucket's lifecycle rule. Bucket object
     versioning, if on, keeps deleted objects until its own expiry rule.
 - **Deleting everything of a person** deletes their session cells and owner cell; the same bounds apply per cell.
+
+## The durable engine in a cell
+
+A cell serves agent chats that ask for the [durable engine](./README.md#durable-engine-optional). The single-file
+bundle includes the engine. It is about 9.22 MB (3.43 MB gzipped), compared with 8.22 MB (3.21 MB gzipped) before the
+engine was added. The cell only evaluates it and starts its storage queue when it has durable work. Until then it
+uses the original alarm policy and waits only for the default runner.
+
+- **Storage.** Pi Durable's tables live in the cell's own database, next to the runner's, under a prefix per
+  session: `pi_<hex of the session id>_`. They are opened with Pi's stock Durable Object adapter. celld v0.6.3 and
+  wrangler accept every statement it issues: it keeps its schema version in a table and uses the storage
+  transaction API, never `PRAGMA user_version` or SQL `BEGIN`. Deleting the session drops exactly its tables and
+  indexes in one transaction; the cell's owner claim and directory rows stay, as for any chat.
+- **Alarms.** Once the cell has loaded Pi, it keeps a heartbeat alarm 10 seconds out while a durable turn can run.
+  A cell that dies mid-turn
+  wakes on another node, gets fresh credentials from the turn's resume grant and continues with no request. A Pi
+  sleep with a deadline (a retry backoff) sets the alarm to that time. An idle session asks for no alarm, and the
+  alarm is cleared when nothing is due, so the cell can leave memory
+  ([What keeps a cell in memory](#what-keeps-a-cell-in-memory)).
+- **A failed Pi storage transaction resets the cell** (`ctx.abort`). It then starts again from what the database
+  holds, writes any transcript entries the read tables are missing, and resumes the turn like after a crash.
+- **Why standing chats use separate cells.** The runner writes through `storage.sql` while Pi commits inside
+  `storage.transaction`. A runner write that lands while a Pi transaction is open is rolled back with it if that
+  transaction fails. The reset above repairs the session itself; a write for another conversation in the same
+  owner cell that was already answered to its caller would be lost. Agent chats are sent without the owner header,
+  so each has its own cell and no such neighbour.
+- **Owner cells.** `POST /v1/owner/split` answers `409 owner_split_pi_session` and the split job waits while an owner
+  cell holds a session on the engine: the split copies the runner's rows only and would leave the transcript behind.
+- **Memory.** Measured locally on celld v0.6.3 with a harness open in every cell: about 1.94 MB in use per resident
+  cell against 1.70 MB before. The engine opens a harness only for a session with work and closes it when idle.
+- **Runner compatibility.** Cloud Den requests the durable engine for Personal Agent standing chats wherever
+  `personalAgents` is enabled; there is no separate rollout switch. If an older runner returns `400 invalid_request`
+  or `400 engine_unavailable` for the preference, Den retries once without it. Chats that already have turns
+  keep their stored engine.
+
+```sh
+pnpm exec tsx scripts/pi-cell-e2e.ts --runtime wrangler                       # Cloudflare's local runtime
+CELLD_BIN=/path/to/celld pnpm exec tsx scripts/pi-cell-e2e.ts --runtime celld  # celld
+```
+
+Set `PI_CELL_PORT_BASE` to run the tests on a different range of local ports.
+
+`pi-cell-e2e.ts` runs a turn with a tool call, a follow-up, a kill in the middle of a tool call and of a streamed
+answer (each continues from the alarm with no request and never runs the tool twice), a failed storage transaction,
+the idle alarm, delete, and two sessions in one owner cell. On wrangler it patches the generated bundle in two
+places, for limits workerd has with either engine: it refuses the `redirect: "error"` option the agent chat MCP
+connection uses, and the bundle's axios HTTP adapter needs a `require` for Node built-ins to start.
 
 ## Deploying the runner
 

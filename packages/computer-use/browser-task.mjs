@@ -98,6 +98,7 @@ function observePage(id, options = {}) {
     observations: new Map(), latest: null, last: null, describe: null, identify: null };
   const elements = [];
   registry.snapshots ??= new WeakMap();
+  registry.uploadInputs ??= new WeakMap();
   registry.optionRefs ??= new WeakMap();
   registry.shownOptions ??= new WeakMap();
   registry.nextOption ??= 0;
@@ -169,6 +170,7 @@ function observePage(id, options = {}) {
       if (copy instanceof HTMLElement) for (const control of copy.querySelectorAll("input,textarea,select,button")) control.remove();
       return copy.textContent || "";
     };
+    const uploadInput = element instanceof HTMLLabelElement && element.control instanceof HTMLInputElement && element.control.type === "file" ? element.control : null;
     const input = element instanceof HTMLInputElement;
     const textarea = element instanceof HTMLTextAreaElement;
     const select = element instanceof HTMLSelectElement;
@@ -188,16 +190,17 @@ function observePage(id, options = {}) {
      * multiple?: boolean, options?: { value: string, label: string, selected?: boolean, disabled: boolean }[], optionsTruncated?: boolean,
      * selectedValues?: string[], valid?: boolean, validationMessage?: string, description?: string }} */
     const state = {
-      tag: element.tagName.toLowerCase(), role: role || (input ? ["checkbox", "radio"].includes(element.type) ? element.type : ["button", "submit", "reset"].includes(element.type) ? "button" : element.type === "search" ? "searchbox" : "textbox" :
+      tag: element.tagName.toLowerCase(), role: uploadInput ? "button" : role || (input ? ["checkbox", "radio"].includes(element.type) ? element.type : ["button", "submit", "reset"].includes(element.type) ? "button" : element.type === "search" ? "searchbox" : "textbox" :
         { BUTTON: "button", A: "link", TEXTAREA: "textbox", SELECT: "combobox", H1: "heading", H2: "heading", H3: "heading", H4: "heading", TR: "row", TABLE: "table" }[element.tagName]) ||
         (element.scrollHeight > element.clientHeight + 4 && /auto|scroll/.test(getComputedStyle(element).overflowY) ? "region" : "text"),
       name: text(name),
-      disabled: element.matches(":disabled") || element.getAttribute("aria-disabled") === "true" || !!element.closest("[inert]"),
+      disabled: !!uploadInput && (uploadInput.matches(":disabled") || uploadInput.getAttribute("aria-disabled") === "true" || !!uploadInput.closest("[inert]")) || element.matches(":disabled") || element.getAttribute("aria-disabled") === "true" || !!element.closest("[inert]"),
       sensitive,
       required: element.required === true || element.getAttribute("aria-required") === "true",
       readOnly: element.readOnly === true || element.getAttribute("aria-readonly") === "true",
     };
     if (input) state.type = element.type;
+    if (uploadInput) state.type = "file";
     if (field) {
       if (reveal || (!sensitive && !select && entered.get(element) === value)) { state.value = value.slice(0, 8000); state.valueTruncated = value.length > 8000; }
       else { state.filled = value.length > 0; state.valueWithheld = true; }
@@ -255,7 +258,7 @@ function observePage(id, options = {}) {
     return item;
   };
   const targets = document.querySelectorAll(interactive
-    ? 'a[href],button,input:not([type="hidden"]),textarea,select,summary,[contenteditable]:not([contenteditable="false"]),[tabindex]:not([tabindex="-1"]),[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="menuitem"],[role="menuitemcheckbox"],[role="menuitemradio"],[role="option"],[role="combobox"],[role="textbox"],[role="searchbox"],[role="slider"],[role="spinbutton"],[role="listbox"],[role="treeitem"]'
+    ? 'a[href],button,label,input:not([type="hidden"]),textarea,select,summary,[contenteditable]:not([contenteditable="false"]),[tabindex]:not([tabindex="-1"]),[role="button"],[role="link"],[role="checkbox"],[role="radio"],[role="switch"],[role="tab"],[role="menuitem"],[role="menuitemcheckbox"],[role="menuitemradio"],[role="option"],[role="combobox"],[role="textbox"],[role="searchbox"],[role="slider"],[role="spinbutton"],[role="listbox"],[role="treeitem"]'
     : 'a[href],button,input,textarea,select,[role],h1,h2,h3,h4,p,label,tr,table,main,aside,section,div,[contenteditable]:not([contenteditable="false"])');
   const scrollRegions = [];
   const items = [];
@@ -263,8 +266,8 @@ function observePage(id, options = {}) {
   for (const element of targets) {
     if (!(element instanceof HTMLElement)) continue;
     // An associated label already supplies the control's accessible name.
-    // Returning it again makes ordinary name-based form targets ambiguous.
-    if (element instanceof HTMLLabelElement && element.control) continue;
+    // File labels are also the visible upload target when the input is hidden.
+    if (element instanceof HTMLLabelElement && (element.control || interactive) && !(element.control instanceof HTMLInputElement && element.control.type === "file")) continue;
     if (++scanned > 6000 || items.length >= limit) { truncated = true; break; }
     const rect = element.getBoundingClientRect();
     const style = getComputedStyle(element);
@@ -282,6 +285,7 @@ function observePage(id, options = {}) {
     // A control moved out of and back into the document keeps its ref.
     if (registry.byRef.get(ref)?.deref() !== element) registry.byRef.set(ref, new WeakRef(element));
     registry.identities.set(element, identify(element, control));
+    if (element instanceof HTMLLabelElement) registry.uploadInputs.set(element, element.control);
     let left = Math.max(0, rect.left), top = Math.max(0, rect.top), right = Math.min(innerWidth, rect.right), bottom = Math.min(innerHeight, rect.bottom);
     for (let parent = element.parentElement; parent && right > left && bottom > top; parent = parent.parentElement) {
       const parentStyle = getComputedStyle(parent), clip = parent.getBoundingClientRect();
@@ -393,7 +397,7 @@ const SECRET_REFUSALS = {
   secrets_unavailable: `Saved secrets cannot be entered in this browser right now, so nothing was typed. ${SECRET_HANDOFF}`,
   unknown_secret: `That secretRef is not one of this conversation's saved secrets, so nothing was typed. Use one the observation lists in availableSecrets. Without one: ${SECRET_HANDOFF}`,
   secret_not_allowed_here: `That secret is not allowed on this website, so nothing was typed. ${SECRET_HANDOFF}`,
-  sign_in_required: "Take over and sign in directly in the browser, then resume.",
+  sign_in_required: "Sign in directly in the browser, then send your next message.",
   credential_declined: "The person did not confirm entering this secret on this site. Nothing was typed.",
   not_editable: "A saved secret goes only into an editable text, password, email, phone, address or search field. Nothing was typed.",
   stale_element: "The field changed before the secret could be entered, so nothing was typed. Observe again before choosing an action.",
@@ -431,6 +435,7 @@ function prepareAction(id, action) {
     || observation.width !== innerWidth || observation.height !== innerHeight || observation.x !== scrollX || observation.y !== scrollY)) throw new Error("stale_observation");
   const element = action.ref ? registry.byRef.get(action.ref)?.deref() : null;
   if (action.ref && (!element || !element.isConnected)) throw new Error("stale_element");
+  if (element instanceof HTMLLabelElement && registry.uploadInputs.get(element) !== element.control) throw new Error("stale_element");
   const control = element ? registry.describe(element) : null;
   // The control must still be what the model saw: same kind and name.
   if (element && registry.identities.get(element) !== registry.identify(element, control)) throw new Error("stale_element");
@@ -848,7 +853,7 @@ export function createBrowserTaskHost({ getTab, tabsFor, ownerOf, activeFor, isV
     checkControl(sessionId, scope.control);
     if (getTab(tab.tabId) !== tab || tab.view.webContents.isDestroyed()) fail("tab_closed", "The browser tab closed while navigation was pending.");
     if (ownerOf(tab.tabId) !== sessionId || navigations.get(tab.tabId) !== scope) fail("wrong_conversation", "The browser navigation owner changed.");
-    if (pausedSessions.has(sessionId)) fail("paused", "The user has browser control until they resume it or send their next message.");
+    if (pausedSessions.has(sessionId)) fail("paused", "The user has browser control until they send their next message.");
     if (!enabled()) fail("browser_disabled", "Browser control was disabled while navigation was pending.");
   }
   async function authorizeNavigation(scope, value) {
@@ -918,7 +923,7 @@ export function createBrowserTaskHost({ getTab, tabsFor, ownerOf, activeFor, isV
     const owner = ownerOf(tabId);
     if (owner) {
       pausedSessions.add(owner);
-      const reason = new BrowserTaskError("paused", "The user has taken over this browser conversation.");
+      const reason = new BrowserTaskError("paused", "The user has browser control in this conversation.");
       stopControl(owner, controls.get(owner), reason);
       opening.get(owner)?.abort(reason);
     }
@@ -931,7 +936,7 @@ export function createBrowserTaskHost({ getTab, tabsFor, ownerOf, activeFor, isV
       const sibling = states.get(item.tabId); sibling?.controller?.abort(); forget(sibling); publish(item.tabId, "paused", reason);
     }
     const state = stateFor(tabId); forget(state);
-    state.controller?.abort(new BrowserTaskError("paused", "Browser control paused. It comes back when the user resumes it or sends their next message."));
+    state.controller?.abort(new BrowserTaskError("paused", "Browser control paused. It comes back when the user sends their next message."));
     publish(tabId, "paused", reason);
   }
   function resume(tabId) {
@@ -993,7 +998,7 @@ export function createBrowserTaskHost({ getTab, tabsFor, ownerOf, activeFor, isV
       ...(typeof options.includeText === "boolean" ? { includeText: options.includeText } : {}), reach: mask.span }), mode === "interactive");
     let image, digest;
     if (includeImage) {
-      if (page.hasPaymentField) fail("payment_required", "This page shows payment card fields. Take over and complete them directly in the browser, then resume.");
+      if (page.hasPaymentField) fail("payment_required", "This page shows payment card fields. The person completes them directly in the browser, then send your next message.");
       if (page.hasCredentialField) fail("credential_on_screen", "This page has a password or code field, or one was filled on it, so no image was taken. Work from its controls without an image.");
       if (secretTabs.has(tab.tabId)) fail("credential_on_screen", "A private value was entered in this tab and the site may show it back, so no image was taken. Work from the page's controls without an image.");
       const png = await captureObservation(tab.view.webContents, page.viewport, (viewport) => capture(tab, viewport));
@@ -1022,7 +1027,7 @@ export function createBrowserTaskHost({ getTab, tabsFor, ownerOf, activeFor, isV
     // This page script is isolated from the site's own tools, so the host's count says whether to look for them.
     const siteTools = tab.webMcpToolCount > 0 ? { siteTools: tab.webMcpToolCount } : {};
     if (mode === "interactive") {
-      const { hasPaymentField, hasCredentialField: _credential, viewport: _viewport, scroll: _scroll, ...compact } = page;
+      const { hasPaymentField, hasCredentialField: _credential, scroll: _scroll, ...compact } = page;
       return { ok: true, tabId: tab.tabId, observationId: id, url: safeUrl(url), trust: TRUST, ...compact, ...siteTools, ...secretState, ...(hasPaymentField ? { payment: "take_over" } : {}), ...(image ? { image } : {}) };
     }
     const { hasCredentialField: _credential, ...full } = page;
@@ -1135,7 +1140,7 @@ export function createBrowserTaskHost({ getTab, tabsFor, ownerOf, activeFor, isV
       if (typeof sessionId !== "string" || !sessionId.trim()) fail("missing_session", "Browser control requires a requesting conversation.");
       if (!enabled()) fail("browser_disabled", "Enable OpenWork Browser in Library, or ask your organization to allow browser control.");
       if (operation === "tabs") return { ok: true, provider: "builtin", externalBrowsers: "unsupported", tabs: tabsFor(sessionId).map((item) => ({ tabId: item.tabId, url: safeUrl(item.view.webContents.getURL()), title: cutText(mask, item.view.webContents.getTitle(), 300), visible: isVisible(item.tabId), status: stateFor(item.tabId).status, operation: stateFor(item.tabId).operation })) };
-      if (pausedSessions.has(sessionId)) fail("paused", "The user has browser control until they resume it or send their next message. End your turn and wait.");
+      if (pausedSessions.has(sessionId)) fail("paused", "The user has browser control until they send their next message. End your turn and wait.");
       const control = controlFor(sessionId);
       controller = new AbortController();
       const requestSignal = AbortSignal.any([controller.signal, control.controller.signal]);
@@ -1162,7 +1167,7 @@ export function createBrowserTaskHost({ getTab, tabsFor, ownerOf, activeFor, isV
         tab = args.tabId ? await Promise.race([resolve(sessionId, args.tabId), canceled]) : matches[0];
         requestSignal.throwIfAborted();
         checkControl(sessionId, control);
-        if (pausedSessions.has(sessionId)) fail("paused", "The user has browser control until they resume it or send their next message. End your turn and wait.");
+        if (pausedSessions.has(sessionId)) fail("paused", "The user has browser control until they send their next message. End your turn and wait.");
         const opened = !tab;
         if (!tab) {
           tab = await Promise.race([
@@ -1194,8 +1199,8 @@ export function createBrowserTaskHost({ getTab, tabsFor, ownerOf, activeFor, isV
       requestSignal.throwIfAborted();
       checkControl(sessionId, control);
       state = stateFor(tab.tabId);
-      if (operation === "pause" || operation === "handoff") { pause(tab.tabId, operation === "handoff" ? "Sign in or continue in the browser, then resume" : "Paused"); return { ok: true, status: "paused", tabId: tab.tabId, next: "user_resume" }; }
-      if (pausedSessions.has(sessionId) || state.status === "paused") fail("paused", "The user has browser control until they resume it or send their next message. End your turn and wait.");
+      if (operation === "pause" || operation === "handoff") { pause(tab.tabId, operation === "handoff" ? "Sign in or continue in the browser, then send your next message" : "Paused"); return { ok: true, status: "paused", tabId: tab.tabId, next: "user_resume" }; }
+      if (pausedSessions.has(sessionId) || state.status === "paused") fail("paused", "The user has browser control until they send their next message. End your turn and wait.");
       if (state.controller) fail("busy", "A browser operation is already running in this tab. Wait for its result; do not queue another action.");
       state.controller = controller;
       const navigationScope = trackNavigation(sessionId, tab, requestSignal);
@@ -1455,7 +1460,8 @@ export function createBrowserTaskHost({ getTab, tabsFor, ownerOf, activeFor, isV
           if (!live()) return changed;
           if (shown.code) return refuse(shown.code);
           if (!approveSecret) return refuse("sign_in_required");
-          const approved = await approveSecret(sessionId, { site, label: secret.label, kind: secret.kind, field: shown.field }, requestSignal) === true;
+          const question = Object.defineProperty({ site, label: secret.label, kind: secret.kind, field: shown.field }, "secretRef", { value: action.secretRef });
+          const approved = await approveSecret(sessionId, question, requestSignal) === true;
           if (!live()) return changed;
           if (!approved) return refuse("credential_declined");
           // The answer covers what the person was shown: this page, this secret and this kind of field.
@@ -1646,7 +1652,7 @@ export function createBrowserTaskHost({ getTab, tabsFor, ownerOf, activeFor, isV
           if (!confirmedSite && !(secretSite && action.type !== "fill") && observed.url === contents.getURL() && ["click", "fill", "key"].includes(action.type)
             && await isolated(contents, credentialTarget, observed.id, action)) {
             const site = new URL(observed.url).origin;
-            const refused = !approveCredential ? ["sign_in_required", "Take over and sign in directly in the browser, then resume."]
+            const refused = !approveCredential ? ["sign_in_required", "Sign in directly in the browser, then send your next message."]
               : !await approveCredential(sessionId, { site }, requestSignal) ? ["credential_declined", "The person did not confirm entering a password or code on this site."] : null;
             requestSignal.throwIfAborted();
             if (refused) {
@@ -1670,6 +1676,7 @@ export function createBrowserTaskHost({ getTab, tabsFor, ownerOf, activeFor, isV
             if (!code) throw error;
             const message = code === "unverifiable_focus" ? "Keyboard input requires a directly focused observed page control. Pass the control's ref or click it first."
               : code === "use_attach" ? "Upload controls take files through attach with the control's ref."
+              : code === "element_outside_viewport" ? "The control is outside the current viewport after scrolling. Ask the person to choose page size Desktop in the browser panel menu. If reloading will not lose unsaved work, browser_navigate with the current URL and pageSize: desktop can also change the layout; observe again afterward. Nothing was dispatched for this step."
               : "The observed control is no longer ready. Observe again before choosing an action.";
             if (!batch) fail(code, message);
             failure = { index, type: action.type, ...(action.ref ? { ref: action.ref } : {}), code, error: message };

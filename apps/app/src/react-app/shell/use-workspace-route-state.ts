@@ -1,4 +1,6 @@
+import { useSessionManagementStore } from "@/react-app/domains/session/sidebar/session-management-store";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { isStandingChatSessionId } from "@/react-app/domains/agents/agent-chat-mode";
 import { useLocation, useNavigate, useParams } from "react-router";
 import type { Session } from "@opencode-ai/sdk/v2/client";
 import { denSessionUpdatedEvent, denSettingsChangedEvent } from "@/app/lib/den-session-events";
@@ -45,6 +47,7 @@ import {
 import { resolveOpenworkConnection } from "./openwork-connection";
 import { createEngineRoutingPoller } from "./engine-routing-poller";
 import { createRouteArchiveReconciler, withArchiveTime } from "./route-session-archive";
+import { routeSessionUpdate } from "./route-session-update";
 import {
   commitRouteWorkspaceSelection,
   createRouteRefreshLifecycle,
@@ -109,16 +112,6 @@ type ModernRouteSessionResolution =
 const ROUTE_REFRESH_STEP_TIMEOUT_MS = 15_000;
 const ROUTE_WORKSPACE_ACTIVATION_SETTLE_MS = 750;
 
-function runtimeSessionTimes(value: unknown): { created?: number; updated?: number; archived?: number } {
-  if (!value || typeof value !== "object") return {};
-  const times: { created?: number; updated?: number; archived?: number } = {};
-  for (const key of ["created", "updated", "archived"] as const) {
-    const time: unknown = Reflect.get(value, key);
-    if (typeof time === "number") times[key] = time;
-  }
-  return times;
-}
-
 function withRouteRefreshTimeout<T>(promise: Promise<T>, label: string): Promise<T> {
   return new Promise<T>((resolve, reject) => {
     const timer = window.setTimeout(
@@ -156,7 +149,8 @@ export function useWorkspaceRouteState(input: UseWorkspaceRouteStateInput) {
       .replace(/^\/extensions\/?/, "")
       .replace(/^\/+|\/+$/g, "")
     : "";
-  const workspaceInferenceSessionId = sessionIdForLegacyWorkspaceInference(routeWorkspaceId, selectedSessionId);
+  const agentThreadRoute = selectedSessionId !== null && isStandingChatSessionId(selectedSessionId);
+  const workspaceInferenceSessionId = sessionIdForLegacyWorkspaceInference(routeWorkspaceId, agentThreadRoute ? null : selectedSessionId);
   const legacyWorkspaceInferenceKey = routeWorkspaceId ? "" : workspaceInferenceSessionId;
   const routeWorkspaceIdRef = useRef(routeWorkspaceId);
   routeWorkspaceIdRef.current = routeWorkspaceId;
@@ -485,6 +479,8 @@ export function useWorkspaceRouteState(input: UseWorkspaceRouteStateInput) {
               const next = { ...current, [workspace.id]: nextItems };
               sessionsByWorkspaceIdRef.current = next;
               setSessionsByWorkspaceId(next);
+              if (engineV2ChatRouting) useSessionManagementStore.getState().pruneSideChatPromotions(workspace.id,
+                new Set(nextItems.flatMap(session => session.openworkSessionLink?.owned ? [session.id] : [])));
               const verifiedCreatedIds = sessionReferenceLoadsRef.current.get(workspace.id)?.createdSessionIds;
               const itemIds = new Set(items.map((session) => session.id));
               const createdSessionIds = new Set(nextItems.flatMap((session) =>
@@ -865,11 +861,7 @@ export function useWorkspaceRouteState(input: UseWorkspaceRouteStateInput) {
           callbacks.onSessionDeleted(update.sessionId);
           return;
         }
-        const times = runtimeSessionTimes(info.time);
-        const apply = (session: RouteSession) => {
-          const next = { ...session, ...info, time: { ...session.time, ...times }, id: update.sessionId };
-          return times.archived === undefined ? next : archiveChanges.current.reconcile(workspaceId, next, { eventUpdated: times.updated });
-        };
+        const apply = routeSessionUpdate(workspaceId, update.sessionId, info, archiveChanges.current);
         const changes = runtimeSessionChangesRef.current.get(workspaceId);
         const previousChange = changes?.get(update.sessionId);
         changes?.set(update.sessionId, (session) => {
@@ -1175,7 +1167,7 @@ export function useWorkspaceRouteState(input: UseWorkspaceRouteStateInput) {
     selectedSessionId &&
       (sessionsByWorkspaceId[selectedWorkspaceId] ?? []).some((session) => session?.id === selectedSessionId),
   );
-  const modernRouteSessionLoadKey = routeWorkspaceId && selectedSessionId && selectedWorkspace && selectedWorkspaceEndpoint
+  const modernRouteSessionLoadKey = !agentThreadRoute && routeWorkspaceId && selectedSessionId && selectedWorkspace && selectedWorkspaceEndpoint
     ? JSON.stringify([
         routeWorkspaceId,
         selectedSessionId,
@@ -1370,6 +1362,7 @@ export function useWorkspaceRouteState(input: UseWorkspaceRouteStateInput) {
     selectedWorkspaceEndpoint,
     selectedWorkspaceServerToken,
     opencodeBaseUrl,
+    engineRoutingReady,
     opencodeClient,
     selectedWorkspaceIsLoading,
     selectedWorkspaceError,

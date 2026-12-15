@@ -36,9 +36,55 @@ test("Drive upload activity names the upload and file, never the noun Drive as a
   expect(getCapabilityCallSentence(call("openwork_drive_upload", {})).failure).toBe("Couldn't upload a file to Google Drive");
 });
 
+test("Slack upload activity uses a basename for a single file", () => {
+  for (const path of ["chart-1.png", "/private/reports/chart-1.png", String.raw`C:\Reports\chart-1.png`]) {
+    expect(getCapabilityCallSentence(call("openwork_slack_upload", {
+      channelId: "C00000000",
+      threadTs: "1234567890.123456",
+      initialComment: "Charts for review",
+      connectionId: "emc_test",
+      paths: [path],
+    }))).toEqual({
+      service: "Slack",
+      present: "Uploading chart-1.png to Slack",
+      past: "Uploaded chart-1.png to Slack",
+      failure: "Couldn't upload chart-1.png to Slack",
+    })
+  }
+})
+
+test("Slack upload activity uses a file count for multiple files", () => {
+  const paths = ["chart-1.png", "chart-2.png", "chart-3.png", "chart-4.png"]
+  expect(getCapabilityCallSentence(call("openwork_slack_upload", { channelId: "C00000000", paths }))).toEqual({
+    service: "Slack",
+    present: "Uploading 4 files to Slack",
+    past: "Uploaded 4 files to Slack",
+    failure: "Couldn't upload 4 files to Slack",
+  })
+})
+
+test("Slack upload activity falls back to generic wording for missing or invalid input", () => {
+  for (const input of [undefined, null, "{", {}, { paths: "chart-1.png" }, { paths: [] }, { paths: [null] }, { paths: [" "] }]) {
+    expect(getCapabilityCallSentence(call("openwork_slack_upload", input))).toEqual({
+      service: "Slack",
+      present: "Uploading files to Slack",
+      past: "Uploaded files to Slack",
+      failure: "Couldn't upload files to Slack",
+    })
+  }
+})
+
+test("private value activity does not invent a service or expose inputs", () => {
+  expect(getCapabilityCallSentence(call("use_private_values", { values: [{ name: "EXAMPLE_KEY" }] }))).toEqual({
+    service: null, past: "Used private values", present: "Using private values", failure: "Couldn't use private values",
+  })
+})
+
 test("the native skill tool names the skill a person would recognize", () => {
   expect(skillDisplayName({ id: "openwork-cloud-debug-openwork-logs-ex2w5r7s" })).toBe("debug-openwork-logs")
   expect(skillDisplayName({ id: "openwork-cloud-create-skill" })).toBe("create-skill")
+  expect(skillDisplayName({ id: "openwork-cloud-get-environment-variable-zepjtfnn" })).toBe("get-environment-variable")
+  expect(skillDisplayName({ id: "openwork-cloud-release-zepjtfnn-ex2w5r7s" })).toBe("release")
   expect(skillDisplayName({ id: "release" })).toBe("release")
   expect(skillDisplayName({ name: "release" })).toBe("release")
   expect(skillDisplayName(undefined)).toBe("")
@@ -62,4 +108,25 @@ test("a connection action listed as its own Connect tool reads like the same act
   for (const name of [undefined, "OpenWork Cloud"]) {
     expect(past("openwork-cloud_linear_list_issues", name)).not.toMatch(/openwork-cloud/i)
   }
+})
+
+test("OpenWork management capabilities format readable verbs instead of falling back to 'a capability'", () => {
+  expect(getCapabilityCallSentence(call("execute_capability", { name: "archiveAutomation" }))).toEqual({
+    service: null,
+    present: "Archiving automation",
+    past: "Archived automation",
+    failure: "Couldn't archive automation",
+  })
+  expect(getCapabilityCallSentence(call("execute_capability", { name: "deactivateAutomation" }))).toEqual({
+    service: null,
+    present: "Deactivating automation",
+    past: "Deactivated automation",
+    failure: "Couldn't deactivate automation",
+  })
+  expect(getCapabilityCallSentence(call("execute_capability", { name: "rememberForPersonalAgent" }))).toEqual({
+    service: null,
+    present: "Remembering for personal agent",
+    past: "Remembered for personal agent",
+    failure: "Couldn't remember for personal agent",
+  })
 })

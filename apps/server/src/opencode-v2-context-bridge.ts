@@ -1,13 +1,17 @@
 import { createHash, randomBytes } from "node:crypto";
+import { realpath } from "node:fs/promises";
+import { isAbsolute, relative, resolve, sep } from "node:path";
 import { z } from "zod";
 import { serve } from "./serve-node.js";
-import { OpenWorkExtensionsPreview } from "./opencode-plugins/openwork-extensions-preview.js";
+import { OpenWorkExtensionsPreview, readOpenworkAgentContext, readOpenworkUiContext } from "./opencode-plugins/openwork-extensions-preview.js";
 import { openworkReadTransport, type OpenworkReadTransport } from "./opencode-plugins/openwork-read-transport.js";
 import { createV2ReadAdapter, readV2SessionActivity } from "./opencode-v2-read-adapter.js";
 import { isRecord } from "./workspace-kv-store.js";
 import { SESSION_LINK_METADATA_KEY, SESSION_PROMPT_SENDER_KEY, readSessionLink, sessionLinkMetadata } from "@openwork/types/session-link";
 import { createV2BrowserBridge } from "./opencode-v2-browser-bridge.js";
-import { DRIVE_UPLOAD_PERMISSION, GMAIL_DRAFT_PERMISSION, OPENWORK_CLOUD_UPLOADS_EXTENSION_ID, OUTLOOK_DRAFT_PERMISSION } from "./extensions/cloud-upload-constants.js";
+import { automationRuntimeKnowledge } from "./automation-runtime-knowledge.js";
+import { OPENWORK_CONTEXT_TOPICS, connectionQuestionInstructions } from "./openwork-agent-prompt.js";
+import { DRIVE_UPLOAD_PERMISSION, GMAIL_DRAFT_PERMISSION, OPENWORK_CLOUD_UPLOADS_EXTENSION_ID, OUTLOOK_DRAFT_PERMISSION, SLACK_UPLOAD_PERMISSION } from "./extensions/cloud-upload-constants.js";
 import { createDriveFileTools, DRIVE_FILE_ACTIONS, type DriveFileAction } from "./opencode-plugins/drive-file-tools.js";
 import { SESSION_GROUP_COMMAND_IDS } from "./opencode-plugins/openwork-session-groups.js";
 import { ASK_FORM, ASK_WITHOUT_WAITING, askArgs, askFormArgs, formQuestions } from "./opencode-plugins/openwork-agent-questions.js";
@@ -18,9 +22,13 @@ import type { FileSendApprovals, FileSendPolicy } from "./file-send-approval.js"
 import { createSandboxToolsBridge } from "./sandbox-tools-bridge.js";
 import type { ServerConfig } from "./types.js";
 import { managedDesktopPolicy } from "./managed-desktop-policy.js";
+import { createMcpEventWatches, listMcpEventServers, listMcpServerEvents, McpEventError, MCP_EVENT_WATCH_TTL_MS } from "./mcp-server-events.js";
+import type { CloudProviderDenSession } from "./cloud-provider-sync.js";
+import { runMediaTool } from "./media-tools.js";
 
+const contextInput = z.object({ topic: z.enum(OPENWORK_CONTEXT_TOPICS).optional() });
 const requestSchema = z.object({
-  name: z.enum(["openwork_context", "openwork_query", "openwork_execute", "openwork_skills", "openwork_skill_read", "openwork_skill_folder", "openwork_drive_upload", "openwork_gmail_draft", "openwork_outlook_draft", ASK_WITHOUT_WAITING, ASK_FORM, ...DRIVE_FILE_ACTIONS]),
+  name: z.enum(["openwork_context", "openwork_query", "openwork_execute", "openwork_agents", "openwork_skills", "openwork_skill_read", "openwork_skill_folder", "openwork_mcp_skills", "openwork_mcp_skill_read", "openwork_mcp_events", "openwork_drive_upload", "openwork_gmail_draft", "openwork_outlook_draft", "openwork_slack_upload", "openwork_media_status", "read_audio", "read_video", ASK_WITHOUT_WAITING, ASK_FORM, ...DRIVE_FILE_ACTIONS]),
   input: z.unknown(),
   sessionId: z.string().max(256).optional(),
   caller: z.object({
@@ -48,6 +56,20 @@ export type EngineApproval = {
   save?: string[];
   asked?: (requestId: string) => void;
 };
+
+async function registeredMediaWorkspace(config: ServerConfig, directory: string): Promise<string | undefined> {
+  if (!isAbsolute(directory)) return;
+  const canonical = (path: string) => realpath(resolve(path)).catch(() => undefined);
+  const workspace = await canonical(directory);
+  if (!workspace || !(await Promise.all(config.workspaces.map(entry =>
+    entry.workspaceType === "local" && entry.path ? canonical(entry.path) : undefined,
+  ))).includes(workspace)) return;
+  for (const root of await Promise.all(config.authorizedRoots.map(canonical))) {
+    if (!root) continue;
+    const child = relative(root, workspace);
+    if (child !== ".." && !child.startsWith(`..${sep}`) && !isAbsolute(child)) return workspace;
+  }
+}
 
 export async function askEngineApproval(engine: EngineConnection | undefined, approval: EngineApproval, signal: AbortSignal): Promise<"once" | "always" | "remembered"> {
   const { subject, nothing } = approval;
@@ -98,7 +120,7 @@ export async function askEngineApproval(engine: EngineConnection | undefined, ap
 const rendererSessionCommandIds = ["session.archive", "session.pin", "session.rename", "session.set_model"];
 const commandIds: readonly string[] = [
   ...SESSION_GROUP_COMMAND_IDS, ...rendererSessionCommandIds,
-  "session.create", "session.send", "session.question.answer", "automation.propose",
+  "session.create", "session.send", "session.question.answer", "automation.propose", "agent.propose",
 ];
 const questionReplyRoute = /^\/workspace\/[^/]+\/opencode2\/api\/session\/[^/]+\/form\/[^/]+\/reply$/;
 const windowCommandIds: readonly string[] = [...rendererSessionCommandIds, "workspace.reload_sessions", "session.open"];
@@ -149,6 +171,16 @@ export function isSessionGroupWritePath(path: string): boolean {
   if (rawQuery !== undefined && [...url.searchParams.keys()].some(key => key !== "destinationGroupId")) return false;
   return sessionGroupRoute.test(rawPath);
 }
+const mcpEventsSchema = z.discriminatedUnion("action", [
+  z.object({ action: z.literal("available") }).strict(),
+  z.object({ action: z.literal("list"), server: z.string().min(1).max(255).optional() }).strict(),
+  z.object({
+    action: z.literal("watch"), server: z.string().min(1).max(255), name: z.string().min(1).max(256),
+    arguments: z.record(z.string(), z.unknown()), instruction: z.string().min(1).max(4_000),
+  }).strict(),
+  z.object({ action: z.literal("watches") }).strict(),
+  z.object({ action: z.literal("stop"), id: z.string().regex(/^[a-f0-9]{24}$/) }).strict(),
+]);
 const driveUploadSchema = z.object({ path: z.string().min(1), folderId: z.string().optional(), connectionId: z.string().optional() }).strict();
 const gmailDraftSchema = z.object({
   to: z.string().min(1), cc: z.string().optional(), bcc: z.string().optional(), subject: z.string().min(1), body: z.string().min(1),
@@ -158,6 +190,13 @@ const addresses = z.array(z.string().min(1)).max(50).optional();
 const outlookDraftSchema = z.object({
   to: addresses, cc: addresses, bcc: addresses, subject: z.string().min(1).optional(), body: z.string(), bodyContentType: z.enum(["text", "html"]).optional(),
   replyToMessageId: z.string().min(1).optional(), connectionId: z.string().optional(),
+  paths: z.array(z.string().min(1)).min(1).max(10),
+}).strict();
+const slackUploadSchema = z.object({
+  channelId: z.string().regex(/^[CGD][A-Z0-9]{8,}$/),
+  threadTs: z.string().regex(/^\d{1,12}\.\d{1,8}$/).optional(),
+  initialComment: z.string().trim().min(1).max(4_000).optional(),
+  connectionId: z.string().regex(/^emc_[A-Za-z0-9]+$/).optional(),
   paths: z.array(z.string().min(1)).min(1).max(10),
 }).strict();
 function bridgeAffordances(value: unknown): unknown {
@@ -177,11 +216,27 @@ export async function createV2ContextBridge(
   prepareDriveUpload?: PrepareDriveUpload,
   fileSends?: { approvals: FileSendApprovals; approvedRequest: (path: string, init?: RequestInit) => Promise<unknown> },
   sandboxConfig?: ServerConfig,
+  providerSession?: () => CloudProviderDenSession | null,
 ) {
   const token = randomBytes(32).toString("base64url");
   const plugin = await OpenWorkExtensionsPreview();
   const questions = new AbortController();
-  let openQuestions = 0;
+  const hostAllowed = () => sandboxConfig ? managedDesktopPolicy(sandboxConfig).assertHostExecution().then(() => true, () => false) : Promise.resolve(false);
+  const eventWatches = sandboxConfig ? createMcpEventWatches({
+    config: sandboxConfig,
+    options: { hostAllowed },
+    deliver: async (target, message) => {
+      const current = engine?.();
+      if (!current) throw new Error("The engine is not running.");
+      const response = await loopbackFetch(new URL(`/api/session/${encodeURIComponent(target.sessionId)}/prompt?location[directory]=${encodeURIComponent(target.directory)}`, current.url), {
+        method: "POST", signal: AbortSignal.timeout(30_000),
+        headers: { authorization: `Basic ${Buffer.from(`${current.username}:${current.password}`).toString("base64")}`, "content-type": "application/json" },
+        body: JSON.stringify({ text: message.text, delivery: "steer", metadata: { [SESSION_PROMPT_SENDER_KEY]: message.sentBy } }),
+      });
+      if (!response.ok) throw new Error("The chat did not accept the event.");
+    },
+  }) : undefined;
+  const openQuestions = new Map<string, Promise<void>>();
   const rememberedDriveUploads = new Set<string>();
   const driveApprovalRevisions = new Map<string, number>();
   const driveApprovalEpoch = randomBytes(16).toString("hex");
@@ -192,7 +247,66 @@ export async function createV2ContextBridge(
       const text = await request.text();
       if (text.length > 64_000) return new Response(null, { status: 413 });
       const call = requestSchema.parse(JSON.parse(text));
-      if (sandboxConfig && (isDriveFileAction(call.name) || ["openwork_drive_upload", "openwork_gmail_draft", "openwork_outlook_draft"].includes(call.name))) {
+      if (call.name === "openwork_media_status" || call.name === "read_audio" || call.name === "read_video") {
+        const session = providerSession?.();
+        const policy = sandboxConfig && managedDesktopPolicy(sandboxConfig);
+        const currentSession = () => {
+          const current = providerSession?.();
+          return session && current?.orgId === session.orgId && current.baseUrl === session.baseUrl && current.token === session.token
+            ? current : null;
+        };
+        if (call.name === "openwork_media_status") {
+          const enabled = Boolean(sandboxConfig && !sandboxConfig.readOnly && policy && session && policy.cachedMediaUnderstandingEnabled(session));
+          return Response.json({ enabled });
+        }
+        const { name, sessionId, caller } = call;
+        const initialEngine = engine?.();
+        if (!sandboxConfig || sandboxConfig.readOnly || !policy || !session || !await policy.mediaUnderstandingEnabled(session) || !currentSession()) {
+          throw new Error("Recording analysis is not available for this organization.");
+        }
+        if (!sessionId || !caller) throw new Error("Recording analysis requires a call from this chat.");
+        if (!await hostAllowed()) throw new Error("Recording analysis requires access to this computer's workspace.");
+        const workspace = await registeredMediaWorkspace(sandboxConfig, caller.directory);
+        if (!workspace) throw new Error("Recording analysis requires a registered workspace for this chat.");
+        const signal = AbortSignal.any([request.signal, questions.signal]);
+        const assertCurrent = async () => {
+          signal.throwIfAborted();
+          if (sandboxConfig.readOnly || !await hostAllowed() || !await policy.mediaUnderstandingEnabled(session)
+            || await registeredMediaWorkspace(sandboxConfig, caller.directory) !== workspace) {
+            throw new Error("Recording analysis access changed. Nothing was sent.");
+          }
+          const current = engine?.();
+          if (!currentSession() || !initialEngine || !current || current.url !== initialEngine.url
+            || current.username !== initialEngine.username || current.password !== initialEngine.password) {
+            throw new Error("The chat or organization changed. Nothing was sent.");
+          }
+          signal.throwIfAborted();
+          return current;
+        };
+        await assertCurrent();
+        let asked = false;
+        let approved = false;
+        const findings = await runMediaTool({ workspace, sessionId, kind: name === "read_audio" ? "audio" : "video",
+          args: call.input, currentSession, signal,
+          approve: async description => {
+            if (asked || !description.trim()) throw new Error("Recording analysis requires a fresh approval.");
+            asked = true;
+            const current = await assertCurrent();
+            const reply = await askEngineApproval(current, {
+              directory: caller.directory, sessionId, messageId: caller.messageId, callId: caller.callId,
+              ...(caller.agent ? { agent: caller.agent } : {}),
+              action: name, resources: [description, `media-read-request:${randomBytes(16).toString("hex")}`], save: [],
+              metadata: { description }, subject: "sending this recording for analysis", nothing: "nothing was sent",
+            }, AbortSignal.any([signal, AbortSignal.timeout(APPROVAL_WAIT_MS)]));
+            if (reply !== "once") throw new Error("Recording analysis must be approved for this call only.");
+            await assertCurrent();
+            approved = true;
+          },
+        });
+        if (!approved) throw new Error("Recording analysis was not approved.");
+        return new Response(findings, { headers: { "Content-Type": "text/plain; charset=utf-8", "Cache-Control": "no-store" } });
+      }
+      if (sandboxConfig && (isDriveFileAction(call.name) || ["openwork_drive_upload", "openwork_gmail_draft", "openwork_outlook_draft", "openwork_slack_upload"].includes(call.name))) {
         await managedDesktopPolicy(sandboxConfig).assertHostExecution();
       }
       let deadline = AbortSignal.timeout(60_000);
@@ -202,7 +316,7 @@ export async function createV2ContextBridge(
         return hostRequest(path, { ...init, signal });
       };
       const approveFileSend = (policy: FileSendPolicy, sessionId: string, caller: NonNullable<typeof call.caller>, send: {
-        kind: string; paths: readonly string[]; account?: string; fileIdentity?: string;
+        kind: string; paths: readonly string[]; account?: string; fileIdentity?: string; everyTime?: boolean;
         metadata: Record<string, unknown>; subject: string; nothing: string;
       }) => {
         if (!fileSends) throw new Error(`OpenWork cannot ask for your approval right now, so ${send.nothing}.`);
@@ -211,6 +325,7 @@ export async function createV2ContextBridge(
           kind: send.kind, directory: caller.directory, sessionId, paths: send.paths,
           ...(caller.agent ? { agent: caller.agent } : {}), ...(current ? { engineUrl: current.url } : {}),
           ...(send.account ? { account: send.account } : {}), ...(send.fileIdentity ? { fileIdentity: send.fileIdentity } : {}),
+          ...(send.everyTime ? { everyTime: true } : {}),
         }, send.nothing, async prompt => {
           const reply = await askEngineApproval(current, {
             directory: caller.directory, sessionId, messageId: caller.messageId, callId: caller.callId, ...(caller.agent ? { agent: caller.agent } : {}),
@@ -220,8 +335,12 @@ export async function createV2ContextBridge(
           return reply === "always" ? "always" : "once";
         });
       };
+      if (call.name === "openwork_agents") {
+        return Response.json(await read("/experimental/connect/agents"));
+      }
       if (call.name === "openwork_skills") {
-        return Response.json(await read("/experimental/connect/skills"));
+        const force = isRecord(call.input) && call.input.force === true;
+        return Response.json(await read(force ? "/experimental/connect/skills?force=1" : "/experimental/connect/skills"));
       }
       if (call.name === "openwork_skill_read") {
         const url = z.string().startsWith("skill://").max(2_048);
@@ -235,16 +354,54 @@ export async function createV2ContextBridge(
         const input = z.object({ url: z.string().startsWith("skill://").endsWith("/SKILL.md").max(2_048) }).strict().parse(call.input);
         return Response.json(await read("/experimental/connect/skills/folder", { method: "POST", body: JSON.stringify(input) }));
       }
+      if (call.name === "openwork_mcp_skills") {
+        return Response.json(await read("/experimental/mcp-skills"));
+      }
+      if (call.name === "openwork_mcp_skill_read") {
+        const input = z.object({ id: z.string().min(1).max(256) }).strict().parse(call.input);
+        return Response.json(await read("/experimental/mcp-skills/read", { method: "POST", body: JSON.stringify(input) }));
+      }
+      if (call.name === "openwork_mcp_events") {
+        const args = mcpEventsSchema.parse(call.input);
+        if (!eventWatches || !sandboxConfig) return Response.json({ ok: false, message: "MCP events are not available in this OpenWork engine." });
+        try {
+          if (args.action === "available") return Response.json({ ok: true, servers: await listMcpEventServers(sandboxConfig, { hostAllowed }) });
+          if (args.action === "list") {
+            return Response.json(args.server
+              ? { ok: true, server: args.server, events: await listMcpServerEvents(sandboxConfig, args.server, { hostAllowed }) }
+              : { ok: true, servers: await listMcpEventServers(sandboxConfig, { hostAllowed }), next: "Choose a server to see its events." });
+          }
+          if (!call.sessionId) throw new McpEventError("OpenWork cannot tell which chat this is, so nothing changed.");
+          if (args.action === "watches") return Response.json({ ok: true, watches: eventWatches.list({ sessionId: call.sessionId }) });
+          if (args.action === "stop") return Response.json({ ok: await eventWatches.stop({ sessionId: call.sessionId }, args.id) });
+          if (!call.caller) throw new McpEventError("OpenWork cannot deliver events to this chat, so nothing is being watched.");
+          const watch = await eventWatches.watch({ sessionId: call.sessionId, directory: call.caller.directory }, args);
+          return Response.json({ ok: true, watch, message: `Watching for up to ${MCP_EVENT_WATCH_TTL_MS / 60_000} minutes. Each event arrives as a message in this chat.` });
+        } catch (error) {
+          if (error instanceof McpEventError) return Response.json({ ok: false, message: error.message });
+          throw error;
+        }
+      }
       if (call.name === ASK_WITHOUT_WAITING || call.name === ASK_FORM) {
         const form = call.name === ASK_FORM ? askFormArgs.parse(call.input) : undefined;
         const args = form ? { questions: formQuestions(form) } : askArgs.parse(call.input);
         const current = engine?.();
         if (!call.sessionId || !call.caller || !current) throw new Error("OpenWork cannot ask the person from here, so nothing was asked.");
-        if (openQuestions >= MAX_OPEN_QUESTIONS) throw new Error("Too many questions are waiting for answers, so nothing was asked. Wait for the person to answer one first.");
-        const asked = await askWithoutWaiting(current, { directory: call.caller.directory, sessionId: call.sessionId, questions: args.questions, ...(form ? { form } : {}) }, request.signal, questions.signal);
-        openQuestions += 1;
-        void asked.settled.finally(() => { openQuestions -= 1; });
-        return Response.json({ ok: true, id: asked.id, message: "Asked. Their answer arrives as a message in this chat; keep working on what does not depend on it." });
+        questions.signal.throwIfAborted();
+        const key = JSON.stringify([call.caller.directory, call.sessionId]);
+        if (openQuestions.has(key)) return Response.json({ ok: false, message: "A question is already waiting for the person in this chat, so this one was not asked. Carry on with the work that does not depend on it, using your best assumption where you safely can." });
+        if (openQuestions.size >= MAX_OPEN_QUESTIONS) throw new Error("Too many questions are waiting for answers, so nothing was asked. Wait for the person to answer one first.");
+        const reservation = Promise.withResolvers<void>();
+        openQuestions.set(key, reservation.promise);
+        const release = () => { openQuestions.delete(key); reservation.resolve(); };
+        try {
+          const asked = await askWithoutWaiting(current, { directory: call.caller.directory, sessionId: call.sessionId, questions: args.questions, ...(form ? { form } : {}) }, request.signal, questions.signal);
+          void asked.settled.then(release, release);
+          return Response.json({ ok: true, id: asked.id, message: "Asked. Their answer arrives as a message in this chat; keep working on what does not depend on it." });
+        } catch (error) {
+          release();
+          throw error;
+        }
       }
       if (call.name === "openwork_drive_upload") {
         const args = driveUploadSchema.parse(call.input);
@@ -341,6 +498,32 @@ export async function createV2ContextBridge(
           extensionId: OPENWORK_CLOUD_UPLOADS_EXTENSION_ID, action: OUTLOOK_DRAFT_PERMISSION, args, context: { directory: call.caller.directory },
         }) }));
       }
+      if (call.name === "openwork_slack_upload") {
+        const args = slackUploadSchema.parse(call.input);
+        if (!call.sessionId || !call.caller) throw new Error("This OpenWork engine cannot ask for your approval, so nothing was uploaded to Slack.");
+        if (!fileSends) throw new Error("OpenWork cannot ask for your approval right now, so nothing was uploaded to Slack.");
+        const metadata = {
+          paths: args.paths, ...(args.initialComment ? { subject: args.initialComment.slice(0, 120) } : {}),
+          target: args.threadTs ? `Slack thread ${args.threadTs} in ${args.channelId}` : `Slack channel ${args.channelId}`,
+          ...(args.connectionId ? { connectionId: args.connectionId } : {}),
+        };
+        const sendPolicy = await fileSends.approvals.policy();
+        if (sendPolicy) await approveFileSend(sendPolicy, call.sessionId, call.caller, {
+          kind: SLACK_UPLOAD_PERMISSION, paths: args.paths, metadata, subject: "this upload", nothing: "nothing was uploaded to Slack",
+          everyTime: true, ...(args.connectionId ? { account: args.connectionId } : {}),
+        });
+        else await askEngineApproval(engine?.(), {
+          directory: call.caller.directory, sessionId: call.sessionId, messageId: call.caller.messageId, callId: call.caller.callId,
+          ...(call.caller.agent ? { agent: call.caller.agent } : {}), action: SLACK_UPLOAD_PERMISSION, resources: args.paths,
+          metadata, subject: "this upload", nothing: "nothing was uploaded to Slack",
+        }, AbortSignal.any([request.signal, AbortSignal.timeout(APPROVAL_WAIT_MS)]));
+        deadline = AbortSignal.timeout(130_000);
+        const signal = AbortSignal.any([request.signal, deadline]);
+        signal.throwIfAborted();
+        return Response.json(await fileSends.approvedRequest("/experimental/extensions/call", { method: "POST", signal, body: JSON.stringify({
+          extensionId: OPENWORK_CLOUD_UPLOADS_EXTENSION_ID, action: SLACK_UPLOAD_PERMISSION, args, context: { directory: call.caller.directory },
+        }) }));
+      }
       if (isDriveFileAction(call.name)) {
         const { sessionId, caller } = call;
         let pushApprovedInChat = false;
@@ -412,11 +595,25 @@ export async function createV2ContextBridge(
           } : undefined;
           return plugin.tool.openwork_execute.execute(call.input, { ...(sessionId ? { sessionID: sessionId } : {}), ...(ask ? { ask } : {}) });
         }
-        const context: unknown = JSON.parse(await plugin.tool.openwork_context.execute());
-        const filtered = bridgeAffordances(context);
-        return JSON.stringify(isRecord(filtered) ? { ...filtered, instructions: {
-          context: "Use openwork_query for discovered read-only affordances and openwork_execute for session.archive (including unarchive), session.pin (pin/unpin), session.rename, session.set_model, session.group commands, session.create, session.send, session.question.answer or automation.propose. Follow the discovered arguments and safety requirements; working sessions cannot be archived or rebound. An automation proposal only shows a review card; it does not create, activate, or run anything. When Code Mode exposes these tools, discover their exact paths with search and compose them there, preserving exceptions and verifying the resulting groups. For other conversations, use session.search then session.read. Session reads include current activity and background-agent counts."
-        } } : filtered);
+        const { topic } = contextInput.parse(call.input ?? {});
+        if (topic === "connections") {
+          const ui = await readOpenworkUiContext();
+          return JSON.stringify({ ok: true, instructions: { connectionQuestions: connectionQuestionInstructions(ui) } });
+        }
+        const snapshot = await readOpenworkAgentContext({ includeProviderAffordances: topic === undefined });
+        const filtered = bridgeAffordances(snapshot);
+        if (!isRecord(filtered)) return JSON.stringify(filtered);
+        if (topic === "automations") {
+          const state = isRecord(filtered.context) ? filtered.context : filtered;
+          const actions = Array.isArray(state.availableAffordances) ? state.availableAffordances : [];
+          return JSON.stringify({ ok: filtered.ok, context: {
+            revision: state.revision,
+            availableAffordances: actions.filter(action => isRecord(action) && action.id === "automation.propose"),
+          }, instructions: { automations: automationRuntimeKnowledge() } });
+        }
+        const context = "Use openwork_query for discovered read-only affordances and openwork_execute for session.archive (including unarchive), session.pin (pin/unpin), session.rename, session.set_model, session.group commands, session.create, session.send, session.question.answer or the proposal commands automation.propose and agent.propose. In a new agent chat, propose before checking any tools or connections, except to read an existing Automation the person wants the agent to take over, and list only connections explicitly asked for or clearly needed. Follow the discovered arguments and safety requirements; working sessions cannot be archived or rebound. An automation proposal only shows a review card; it does not create, activate, or run anything. When Code Mode exposes these tools, discover their exact paths with search and compose them there, preserving exceptions and verifying the resulting groups. For other conversations, use session.search then session.read. Session reads include current activity and background-agent counts. When session.tree is listed, the sessions you start appear under this one and report back when they finish a turn: query session.tree for them instead of polling, and manage each by sessionId.";
+        const instructions = topic === "app" ? { context } : { context, automations: automationRuntimeKnowledge(), connectionQuestions: connectionQuestionInstructions(snapshot) };
+        return JSON.stringify({ ...filtered, instructions });
       });
       return new Response(result, { headers: { "Content-Type": "application/json" } });
     } catch (error) {
@@ -429,5 +626,5 @@ export async function createV2ContextBridge(
   }) : undefined;
   return { url: `http://127.0.0.1:${server.port}/read`, token, browser: { url: browser.url, token: browser.token },
     ...(sandbox ? { sandbox: { url: sandbox.url, token: sandbox.token } } : {}),
-    close: async () => { questions.abort(); await sandbox?.close(); await browser.close(); await server.stop(); await plugin.dispose(); } };
+    close: async () => { questions.abort(); eventWatches?.close(); await Promise.all(openQuestions.values()); await sandbox?.close(); await browser.close(); await server.stop(); await plugin.dispose(); } };
 }

@@ -18,9 +18,9 @@ import {
   gatewayPeriodPossessives,
 } from "./gateway-usage-state";
 import { useGatewayUsage } from "./use-gateway-usage";
-import { GatewayMemberUsageSections, UsageSettingsSection } from "./gateway-member-usage-section";
+import { GatewayMemberUsageSections, UsageSettingsSection, useGatewayMemberUsage } from "./gateway-member-usage-section";
 import { gatewayApprovalKey, useGatewayApprovalDismissals } from "./gateway-usage-approval-store";
-import { UsageLimitCard, UsageLimitLocked, useUsageLimitViewer } from "./usage-limit-card";
+import { UsageLimitCard, UsageLimitLocked, UsageLimitRetry, useUsageLimitViewer } from "./usage-limit-card";
 import { denDashboardUrl } from "@/app/lib/den-dashboard-links";
 import { openAlternativeModelPicker } from "@/app/lib/inference-access";
 import { usePlatform } from "@/react-app/kernel/platform";
@@ -86,12 +86,13 @@ export function GatewayIncreaseForm({ pending, error, onSubmit, onCancel }: {
   );
 }
 
-export function GatewayUsageNotice({ state, status, stale, providerName = null, canSwitchProvider = false, sessionId, messageSaved = false }: {
+export function GatewayUsageNotice({ state, status, stale, providerName = null, canSwitchProvider = false, sessionId, messageSaved = false, onRetry }: {
   state: "blocked" | "over_limit"; status: GatewayUsageStatus; stale: boolean;
   providerName?: string | null;
   canSwitchProvider?: boolean;
   sessionId?: string;
   messageSaved?: boolean;
+  onRetry?: () => void;
 }) {
   const navigate = useNavigate();
   const platform = usePlatform();
@@ -115,13 +116,14 @@ export function GatewayUsageNotice({ state, status, stale, providerName = null, 
     );
   }
 
+  const retry = onRetry ? <UsageLimitRetry onRetry={onRetry} /> : null;
   const pendingBucket = buckets.find((item) => item.resetRequestStatus === "pending");
   if (pendingBucket) {
     return (
       <ComposerNoticeCard testId="gateway-usage-notice" icon={<Clock />}
         title={`Asked for ${formatGatewayMoney(gatewayIncreaseMicroUsd(pendingBucket))} more ${gatewayPeriodLabels[pendingBucket.timeframe].toLowerCase()}${forProvider}`}
         detail={staleNote ?? <>Waiting for an admin{switchNote ? "." : null}{switchNote}</>}
-        actions={seeUsage} />
+        actions={<>{seeUsage}{retry}</>} />
     );
   }
 
@@ -136,13 +138,14 @@ export function GatewayUsageNotice({ state, status, stale, providerName = null, 
           <GatewayIncreaseForm pending={usage.reset.isPending} error={usage.reset.isError}
             onCancel={() => { usage.reset.reset(); setAsking(false); }}
             onSubmit={(reason) => usage.reset.mutate({ bucketId: askable.id, reason }, { onSuccess: () => setAsking(false) })} />
+          {retry ? <div className="mt-1 flex justify-end">{retry}</div> : null}
         </div>
       </ComposerNoticeCard>
     );
   }
 
   return (
-    <UsageLimitCard testId="gateway-usage-notice" kind="gateway_budget" saved={messageSaved}
+    <UsageLimitCard testId="gateway-usage-notice" kind="gateway_budget" saved={messageSaved} onRetry={onRetry}
       title={`You’ve used ${gatewayPeriodPossessives[bucket.timeframe]} ${formatGatewayMoney(bucket.allowanceMicroUsd)}${forProvider}`}
       reset={staleNote ?? <><GatewayResetTime value={bucket.resetAt} />{switchNote}</>}
       actions={<>
@@ -279,9 +282,11 @@ function TechnicalDetails({ status }: { status: GatewayUsageStatus }) {
 
 export function GatewayUsageSettingsView({ onOpenAccount }: { onOpenAccount: () => void }) {
   const usage = useGatewayUsage(true, true);
+  const memberUsage = useGatewayMemberUsage();
+  const managed = memberUsage.query.data?.providerManagedBudgets ?? [];
   const [askingId, setAskingId] = useState<string | null>(null);
   const status = usage.data;
-  const groups = status ? gatewayUsageLimitGroups(status) : [];
+  const groups = status ? gatewayUsageLimitGroups(status).filter((group) => !managed.some(({ id }) => id === group.key)) : [];
   const labelled = groups.some((group) => group.providerName !== null);
   const requestable = groups.flatMap((group) => group.buckets.map((bucket) => ({ bucket, providerName: labelled ? group.providerName ?? "Default" : undefined })))
     .filter(({ bucket }) => bucket.allowRequestReset);
@@ -308,9 +313,12 @@ export function GatewayUsageSettingsView({ onOpenAccount }: { onOpenAccount: () 
           <Button size="xs" variant="ghost" disabled={usage.query.isFetching} onClick={() => void usage.query.refetch()}>Try again</Button>
         </p>
       ) : null}
+      {managed.length ? <UsageSettingsSection title="Provider-managed budgets" testId="gateway-provider-managed-budgets">
+        <p className="px-3.5 py-3 text-[13px] text-muted-foreground">Hard budgets for {managed.map(({ name }) => name).join(", ")} are managed by the provider, not OpenWork.</p>
+      </UsageSettingsSection> : null}
       {!groups.length ? (
         <UsageSettingsSection title="Your limits">
-          <div className="flex items-center justify-between px-3.5 py-3 text-[13px]"><span className="text-foreground">No limit</span></div>
+          <div className="flex items-center justify-between px-3.5 py-3 text-[13px]"><span className="text-foreground">{managed.length || memberUsage.query.isPending || memberUsage.query.isError ? "No OpenWork limit" : "No limit"}</span></div>
         </UsageSettingsSection>
       ) : groups.map((group) => (
         <UsageSettingsSection key={group.key}
@@ -337,7 +345,7 @@ export function GatewayUsageSettingsView({ onOpenAccount }: { onOpenAccount: () 
   return (
     <div data-testid="gateway-usage-settings" className="flex w-full max-w-3xl flex-col gap-8">
       {content}
-      {usage.authorized ? <GatewayMemberUsageSections /> : null}
+      {usage.authorized ? <GatewayMemberUsageSections memberUsage={memberUsage} /> : null}
     </div>
   );
 }

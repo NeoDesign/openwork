@@ -1,10 +1,9 @@
-import type { SessionLinkKind } from "@openwork/types/session-link";
 import type { WorkspaceSessionGroup } from "../../../../app/types";
 import type { FeedFolder, FeedGroupBy, FeedPlacement, FeedSortBy, WorkspaceGroupState } from "./session-management-store";
 import { sessionCreatedAt, sessionLastActivityAt } from "./session-activity";
 import { workbenchSessionKey } from "../chat/workbench-store";
 import { shouldHideAttachedSideChat } from "./side-chat-status";
-import { EMPTY_SESSION_TREE, type SessionTree } from "./session-tree";
+import { hideParentSideChat } from "./parent-side-chats";
 import {
   getRootSessions,
   isActiveWorkSessionStatus,
@@ -13,13 +12,32 @@ import {
   type SessionListItem,
 } from "./utils";
 
-const DAY_MS = 24 * 60 * 60 * 1000;
-
 export type FeedEntry = {
   group: WorkspaceSessionGroup;
   session: SessionListItem;
-  nested?: { depth: number; kind: SessionLinkKind };
 };
+export type VisibleFeedRow =
+  | { key: string; kind: "session"; entry: FeedEntry }
+  | { key: string; kind: "side-chat"; parent: FeedEntry; session: SessionListItem; connectToNext: boolean };
+
+export function flattenVisibleFeedRows(
+  entries: readonly FeedEntry[],
+  childrenOf?: (workspaceId: string, parentId: string) => readonly SessionListItem[],
+): VisibleFeedRow[] {
+  return entries.flatMap((entry): VisibleFeedRow[] => {
+    const workspaceId = entry.group.workspace.id;
+    const parentId = entry.session.id;
+    const children = childrenOf?.(workspaceId, parentId) ?? [];
+    return [
+      { key: workbenchSessionKey({ workspaceId, sessionId: parentId }), kind: "session", entry },
+      ...children.map((session, index): VisibleFeedRow => ({
+        key: JSON.stringify([workspaceId, parentId, session.id]), kind: "side-chat", parent: entry, session,
+        connectToNext: index < children.length - 1,
+      })),
+    ];
+  });
+}
+
 export type FeedSection = "today" | "yesterday" | "earlier" | "active" | "inactive" | "all";
 const SECTION_ORDER: Record<FeedGroupBy, FeedSection[]> = {
   day: ["today", "yesterday", "earlier"],
@@ -42,7 +60,10 @@ export type SessionFeed = {
 
 export type SessionFeedContext = {
   pinnedIds: ReadonlySet<string>;
+  sideChatActionsEnabled?: boolean;
   attachedSideChatKeys: ReadonlySet<string>;
+  parentSideChatKeys?: ReadonlySet<string>;
+  sideChatErrorParentIds?: ReadonlySet<string>;
   selectedSessionId: string | null;
   unreadIds: ReadonlySet<string>;
   workedAtById: Readonly<Record<string, number>>;
@@ -53,7 +74,6 @@ export type SessionFeedContext = {
   groupsByWorkspace: Readonly<Record<string, WorkspaceGroupState>>;
   groupBy: FeedGroupBy;
   sortBy: FeedSortBy;
-  treeFor?: (workspaceId: string) => SessionTree;
 };
 
 export function feedActivityKey(
@@ -82,20 +102,15 @@ export function buildSessionFeed(groups: readonly WorkspaceSessionGroup[], conte
     const groupId = context.groupsByWorkspace[workspaceId]?.assignments[sessionId];
     return groupId ? folders.find((folder) => folder.workspaceId === workspaceId && folder.groupId === groupId) : undefined;
   };
-  const treeFor = (workspaceId: string) => context.treeFor?.(workspaceId) ?? EMPTY_SESSION_TREE;
-  const withNested = (entries: FeedEntry[]) => entries.flatMap((entry) => [
-    entry,
-    ...treeFor(entry.group.workspace.id).descendantsOf(entry.session.id)
-      .map((child): FeedEntry => ({ group: entry.group, session: child.session, nested: { depth: child.depth, kind: child.kind } })),
-  ]);
   for (const group of groups) {
-    const tree = treeFor(group.workspace.id);
     const roots = getRootSessions(partitionArchivedSessions(group.sessions).active)
-      .filter((session) => !context.pinnedIds.has(session.id) && !tree.nestedIds.has(session.id) && !(shouldHideAttachedSideChat(
-        context.attachedSideChatKeys.has(workbenchSessionKey({ workspaceId: group.workspace.id, sessionId: session.id })),
-        context.selectedSessionId === session.id,
-        context.statusById?.[session.id],
-      ) && tree.descendantsOf(session.id).length === 0));
+      .filter((session) => !context.pinnedIds.has(session.id) && !(context.parentSideChatKeys
+        ? hideParentSideChat(context.parentSideChatKeys, group.workspace.id, session.id)
+        : !context.sideChatActionsEnabled && shouldHideAttachedSideChat(
+          context.attachedSideChatKeys.has(workbenchSessionKey({ workspaceId: group.workspace.id, sessionId: session.id })),
+          context.selectedSessionId === session.id,
+          context.statusById?.[session.id],
+        )));
     for (const session of roots) {
       const folder = folderFor(group.workspace.id, session.id);
       (folder ? folder.entries : listed).push({ group, session });
@@ -116,7 +131,7 @@ export function buildSessionFeed(groups: readonly WorkspaceSessionGroup[], conte
   const newestFirst = (a: FeedEntry, b: FeedEntry) => timeOf(b.session) - timeOf(a.session);
   listed.sort(newestFirst);
   for (const folder of folders) {
-    folder.entries = withNested(folder.entries.sort(newestFirst));
+    folder.entries.sort(newestFirst);
     const ids = folder.entries.map((entry) => entry.session.id);
     folder.attention = ids.some((id) => isNeedsAttentionSessionStatus(context.statusById?.[id])) ? "needs-you"
       : ids.some((id) => context.unreadIds.has(id)) ? "unread"
@@ -126,24 +141,27 @@ export function buildSessionFeed(groups: readonly WorkspaceSessionGroup[], conte
   const midnight = new Date(context.now);
   midnight.setHours(0, 0, 0, 0);
   const today = midnight.getTime();
+  const yesterday = new Date(midnight);
+  yesterday.setDate(yesterday.getDate() - 1);
+  yesterday.setHours(0, 0, 0, 0);
+  const yesterdayStart = yesterday.getTime();
   const isActive = (sessionId: string) => {
     const status = context.statusById?.[sessionId];
-    return isActiveWorkSessionStatus(status) || isNeedsAttentionSessionStatus(status) || context.unreadIds.has(sessionId);
+    return isActiveWorkSessionStatus(status) || isNeedsAttentionSessionStatus(status) || context.unreadIds.has(sessionId)
+      || (status === "error" && context.sideChatErrorParentIds?.has(sessionId));
   };
-  const sectionOf = ({ group, session }: FeedEntry): FeedSection => {
+  const sectionOf = ({ session }: FeedEntry): FeedSection => {
     if (context.groupBy === "none") return "all";
     if (context.groupBy === "activity") {
-      return isActive(session.id) || treeFor(group.workspace.id).descendantsOf(session.id).some((child) => isActive(child.session.id))
-        ? "active"
-        : "inactive";
+      return isActive(session.id) ? "active" : "inactive";
     }
     const at = timeOf(session);
-    return at >= today ? "today" : at >= today - DAY_MS ? "yesterday" : "earlier";
+    return at >= today ? "today" : at >= yesterdayStart ? "yesterday" : "earlier";
   };
   const bySection = new Map(SECTION_ORDER[context.groupBy].map((section): [FeedSection, FeedEntry[]] => [section, []]));
   for (const entry of listed) bySection.get(sectionOf(entry))?.push(entry);
   const sections = [...bySection]
     .filter(([, entries]) => entries.length > 0)
-    .map(([section, entries]) => ({ section, entries: withNested(entries) }));
+    .map(([section, entries]) => ({ section, entries }));
   return { folders, sections, sortKeyById, reorderable };
 }

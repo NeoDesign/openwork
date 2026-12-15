@@ -1,5 +1,6 @@
-import { eq } from "@openwork-ee/den-db/drizzle"
-import { expireUsageRequestsForMembers } from "@openwork-ee/den-db/gateway-usage-limits"
+import { deleteCloudCodingMemberData, revokeCloudCodingTokens } from "./cloud-coding/links.js"
+import { and, asc, eq, gt, inArray } from "@openwork-ee/den-db/drizzle"
+import { expireUsageRequestsForMembers, removeMemberUsageAssignments } from "@openwork-ee/den-db/gateway-usage-limits"
 import {
   AuthAccountTable,
   AuthApiKeyTable,
@@ -8,6 +9,7 @@ import {
   FreeAutoLimitEventTable,
   FreeAutoPurchaseTable,
   DesktopHandoffGrantTable,
+  GatewayUsageBucketTable,
   HeadlessResumeGrantTable,
   HeadlessResumeRevocationTable,
   ExternalIdentityTable,
@@ -18,6 +20,7 @@ import {
   OAuthClientTable,
   OAuthConsentTable,
   OAuthRefreshTokenTable,
+  OrganizationTable,
   ScimSyncEventTable,
   WorkerTable,
 } from "@openwork-ee/den-db/schema"
@@ -37,11 +40,44 @@ export async function deleteGlobalAuthUser(userId: UserId) {
     .select({ id: AuthSessionTable.id, token: AuthSessionTable.token })
     .from(AuthSessionTable)
     .where(eq(AuthSessionTable.userId, userId))
-  const { oauthConsents, gatewayCredentials } = await db.transaction(async (tx) => {
-    const members = await tx.select({ id: MemberTable.id }).from(MemberTable)
+  const preLockedOrgIds = [...new Set(memberships.map((membership) => membership.organizationId))].sort()
+  const { oauthConsents, gatewayCredentials, githubTokens } = await db.transaction(async (tx) => {
+    const now = new Date()
+    if (preLockedOrgIds.length > 0) {
+      await tx
+        .select({ id: OrganizationTable.id })
+        .from(OrganizationTable)
+        .where(inArray(OrganizationTable.id, preLockedOrgIds))
+        .orderBy(asc(OrganizationTable.id))
+        .for("update")
+    }
+    const members = await tx.select({ id: MemberTable.id, organizationId: MemberTable.organizationId }).from(MemberTable)
       .where(eq(MemberTable.userId, userId)).orderBy(MemberTable.id).for("update")
-    await expireUsageRequestsForMembers(tx, members.map((member) => member.id))
-    const credentials = await revokeInferenceCredentialsForMembers(tx, members.map((member) => member.id))
+    const memberIdsByOrg = new Map<typeof OrganizationTable.$inferSelect.id, Array<typeof MemberTable.$inferSelect.id>>()
+    for (const member of members) {
+      const list = memberIdsByOrg.get(member.organizationId) ?? []
+      list.push(member.id)
+      memberIdsByOrg.set(member.organizationId, list)
+    }
+    for (const [organizationId, orgMemberIds] of [...memberIdsByOrg.entries()].sort(([a], [b]) => a.localeCompare(b))) {
+      await removeMemberUsageAssignments(tx, {
+        organizationId,
+        memberIds: orgMemberIds,
+        actorId: null,
+        now,
+      })
+    }
+    const memberIds = members.map((member) => member.id)
+    await expireUsageRequestsForMembers(tx, memberIds)
+    if (memberIds.length > 0) {
+      await tx
+        .update(GatewayUsageBucketTable)
+        .set({ extensionMicroUsd: 0 })
+        .where(and(inArray(GatewayUsageBucketTable.memberId, memberIds), gt(GatewayUsageBucketTable.resetAt, now)))
+    }
+    const credentials = await revokeInferenceCredentialsForMembers(tx, memberIds)
+    const githubTokens: string[] = []
+    for (const { organizationId, id } of members) githubTokens.push(...await deleteCloudCodingMemberData({ organizationId, memberId: id }, tx))
     const consentRows = await tx
       .select({ id: OAuthConsentTable.id })
       .from(OAuthConsentTable)
@@ -66,9 +102,10 @@ export async function deleteGlobalAuthUser(userId: UserId) {
     await tx.delete(FreeAutoLimitEventTable).where(eq(FreeAutoLimitEventTable.user_id, userId))
     await tx.delete(FreeAutoPurchaseTable).where(eq(FreeAutoPurchaseTable.user_id, userId))
     await tx.delete(AuthUserTable).where(eq(AuthUserTable.id, userId))
-    return { oauthConsents: consentRows, gatewayCredentials: credentials }
+    return { oauthConsents: consentRows, gatewayCredentials: credentials, githubTokens }
   })
   await revokeUpstreamCredentials(gatewayCredentials)
+  await revokeCloudCodingTokens(githubTokens)
   await Promise.all(Array.from(new Set(memberships.map((membership) => membership.organizationId))).map((organizationId) => cache.org.deleteMembers(organizationId)))
   await Promise.all(sessions.flatMap((session) => [
     cache.auth.revokeSession(session.token),

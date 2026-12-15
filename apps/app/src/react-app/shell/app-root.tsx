@@ -26,6 +26,7 @@ import { Button } from "../../components/ui/button";
 import { t } from "../../i18n";
 import { useDenAuth } from "../domains/cloud/den-auth-provider";
 import { useMemberActivitySync } from "../domains/cloud/use-member-activity-sync";
+import { useOrgFeature } from "../domains/cloud/use-org-feature";
 import { useDesktopConfig } from "../domains/cloud/desktop-config-provider";
 import {
   clearCloudInventoryCache,
@@ -39,6 +40,7 @@ import { ChatDeepLinkListener } from "./chat-deep-link-listener";
 import { NewProvidersListener } from "./new-providers-listener";
 import { LowStorageNotifier } from "./low-storage-notifier";
 import { AutomationFailureNotifier } from "@/react-app/domains/automations/automation-failure-notifier";
+import { NotifyDesktopWatcher } from "./notify-desktop-watcher";
 import { useDesktopFontZoomBehavior } from "./font-zoom";
 import { LoadingOverlay } from "./loading-overlay";
 import { useVisualViewportInset } from "../../hooks/use-visual-viewport-inset";
@@ -57,9 +59,9 @@ import {
 } from "./control/control-provider";
 import { OpenworkContextPublisher } from "./openwork-context-publisher";
 import { SessionRoute } from "./session-route";
-import { DesktopUpdaterProvider } from "../domains/settings/state/desktop-updater-provider";
+import { DesktopUpdaterProvider, useDesktopUpdater } from "../domains/settings/state/desktop-updater-provider";
 import { SettingsRoute } from "./settings-route";
-import { ShellConfigProvider } from "./shell-config";
+import { AppProviders, type AppRuntime } from "./providers";
 import { WelcomeRoute } from "./welcome-route";
 import { readOrgSelectionPending } from "../../app/lib/den-sign-in-intent";
 import { readSignInReturnTarget, resolvePostHandoffRoute, shouldHandleSignInReturnAttempt } from "../../app/lib/den-sign-in-return";
@@ -72,13 +74,20 @@ import {
 import { StartupScreen } from "./startup-screen";
 import { WebStartupScreen } from "./workspace-startup-status";
 import { isOpenworkGatewayRuntime } from "../../app/lib/gateway-runtime";
+import { CloudChatWeb, cloudChatWebLocation } from "./cloud-chat-web";
 
+
+function DesktopDeviceReporting() {
+  const computersEnabled = useOrgFeature("computers");
+  return <DeviceReporter computersEnabled={computersEnabled} />;
+}
 
 type DenSigninGateProps = {
   children: ReactNode;
 };
 
 const readDenBootstrapSnapshot = () => readDenBootstrapConfig();
+const readDenHasActiveOrg = () => Boolean(readDenSettings().activeOrgId?.trim());
 
 const subscribeToDenBootstrap = (onStoreChange: () => void) => {
   if (typeof window === "undefined") return () => {};
@@ -99,6 +108,7 @@ function DenSigninGate({ children }: DenSigninGateProps) {
     readDenBootstrapSnapshot,
     readDenBootstrapSnapshot,
   );
+  const hasActiveOrg = useSyncExternalStore(subscribeToDenBootstrap, readDenHasActiveOrg, readDenHasActiveOrg);
   const requireSignin = bootstrap.requireSignin;
   const path = location.pathname.toLowerCase();
   const onSignin = path === "/signin" || path.startsWith("/signin/");
@@ -124,6 +134,7 @@ function DenSigninGate({ children }: DenSigninGateProps) {
       onSignin,
       onOnboarding,
       orgSelectionPending: denAuth.isSignedIn && readOrgSelectionPending().pending,
+      hasActiveOrg,
     });
     if (redirect === "signed-in-home") {
       navigate(
@@ -138,6 +149,7 @@ function DenSigninGate({ children }: DenSigninGateProps) {
   }, [
     denAuth.isSignedIn,
     denAuth.status,
+    hasActiveOrg,
     hasPreparedBootstrap,
     location,
     navigate,
@@ -452,9 +464,41 @@ function useOutboundEgressAllowed() {
   });
 }
 
+function DesktopSigninPage() {
+  const { updateEnv } = useDesktopUpdater();
+  const updateNotice = updateEnv?.pending ? t("settings.updates_policy_pending")
+    : updateEnv?.managed && updateEnv.policySource === "den" ? t("settings.updates_managed_by_it") : null;
+  return <ForcedSigninPage developerMode={false} updateNotice={updateNotice} />;
+}
+
 export function AppRoot() {
+  const location = useLocation();
+  const cloud = cloudChatWebLocation(location);
+  if (cloud && location.pathname !== cloud.pathname) return <Navigate to={cloud} replace />;
+  const runtime: AppRuntime = cloud ? "durable" : "workspace";
+  return <AppProviders runtime={runtime}><AppViewport runtime={runtime} /></AppProviders>;
+}
+
+function AppViewport({ runtime }: { runtime: AppRuntime }) {
   useDesktopFontZoomBehavior();
   useVisualViewportInset();
+  return runtime === "durable" ? <AppControls><CloudChatWeb /></AppControls> : <WorkspaceAppRoot />;
+}
+
+function AppControls({ children, workspace = false }: { children: ReactNode; workspace?: boolean }) {
+  return (
+    <OpenworkControlProvider>
+      <OpenworkRouteControlActions />
+      {workspace ? <ChatDeepLinkListener /> : null}
+      {workspace ? <OpenworkContextPublisher /> : null}
+      <DenAuthControlActions />
+      {workspace ? <BrandThemeControlActions /> : null}
+      <EnterpriseActivationGate>{children}</EnterpriseActivationGate>
+    </OpenworkControlProvider>
+  );
+}
+
+function WorkspaceAppRoot() {
   const egressAllowed = useOutboundEgressAllowed();
   useMemberActivitySync(egressAllowed);
   useEngineRouting(egressAllowed);
@@ -481,26 +525,19 @@ export function AppRoot() {
     <>
       <DevProfiler id="AppRoot">
         <DesktopUpdaterProvider>
-        <ShellConfigProvider>
         <AppMenuProvider>
-        <OpenworkControlProvider>
-          <OpenworkRouteControlActions />
-          <ChatDeepLinkListener />
-          <OpenworkContextPublisher />
-          <DenAuthControlActions />
-          <BrandThemeControlActions />
-          <EnterpriseActivationGate>
+          <AppControls workspace>
             <DenSigninGate>
               <OpenWorkWebAccessGate>
                 <CloudWorkspaceStatusProvider>
                   {isElectronRuntime() ? <ComputerBridge /> : null}
-                  {isElectronRuntime() ? <DeviceReporter /> : null}
+                  {isElectronRuntime() ? <DesktopDeviceReporting /> : null}
                   <Routes>
               <Route
                 path="/signin"
                 element={
                   <DevProfiler id="SigninRoute">
-                    <ForcedSigninPage developerMode={false} />
+                    <DesktopSigninPage />
                   </DevProfiler>
                 }
               />
@@ -615,14 +652,13 @@ export function AppRoot() {
                 </CloudWorkspaceStatusProvider>
               </OpenWorkWebAccessGate>
             </DenSigninGate>
-          </EnterpriseActivationGate>
-        </OpenworkControlProvider>
+          </AppControls>
         </AppMenuProvider>
-        </ShellConfigProvider>
         </DesktopUpdaterProvider>
       </DevProfiler>
       <NewProvidersListener />
       <AutomationFailureNotifier />
+      <NotifyDesktopWatcher />
       <LowStorageNotifier />
       <DevProfilerOverlay />
       <ReactRenderWatchdogOverlay />

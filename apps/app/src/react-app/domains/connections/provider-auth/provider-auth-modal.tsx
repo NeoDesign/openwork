@@ -42,6 +42,9 @@ import { openDesktopUrl } from "@/app/lib/desktop";
 import { isDesktopRuntime } from "@/app/utils";
 import { compareProviders } from "@/app/utils/providers";
 import { Button } from "@/components/ui/button";
+import { NativeOAuthPanel } from "./native-oauth-panel";
+import { ProviderMethodFields } from "./provider-method-fields";
+import { providerFormState, type ProviderAnswers } from "./provider-methods";
 import { ProviderIcon } from "../../../design-system/provider-icon";
 import { OrganizationMark, ProviderSectionLabel, ProviderStatus, ProviderTile } from "../../settings/pages/provider-rows";
 import { autoProviderSubtitle } from "../../models/model-catalog";
@@ -81,6 +84,14 @@ export const PROVIDER_LABELS: Record<string, string> = {
 const OPENWORK_MODELS_PROVIDER_ID = "openwork";
 
 export type ProviderAuthModalProps = {
+  onConnected?: (providerId: string) => void;
+  renderPicker?: (props: {
+    personal: ProviderAuthEntry[];
+    error: string | null;
+    onPersonal: (id: string) => void;
+    onConnected?: (providerId: string) => void;
+    onClose: () => void;
+  }) => React.ReactElement;
   claudeAgent?: ClaudeAgentSetupState;
   onConnectClaudeAgent?: () => Promise<unknown>;
   onSignInClaudeAgent?: () => Promise<unknown>;
@@ -96,12 +107,13 @@ export type ProviderAuthModalProps = {
   keylessProviderIds?: ReadonlySet<string>;
   gatewayProviderIds?: ReadonlySet<string>;
   authMethods: Record<string, ProviderAuthMethod[]>;
-  onSelect: (providerId: string, methodIndex?: number) => Promise<ProviderOAuthStartResult>;
-  onSubmitApiKey: (providerId: string, apiKey: string) => Promise<string | void>;
+  onSelect: (providerId: string, methodIndex?: number, answer?: ProviderAnswers) => Promise<ProviderOAuthStartResult>;
+  onSubmitApiKey: (providerId: string, apiKey: string, answer?: ProviderAnswers) => Promise<string | void>;
   onSubmitOAuth: (
     providerId: string,
     methodIndex: number,
     code?: string,
+    attemptID?: string,
   ) => Promise<{ connected: boolean; pending?: boolean; message?: string }>;
   onRefreshProviders?: () => Promise<unknown>;
   openWorkModelsState?: "included" | "off" | "unavailable";
@@ -115,9 +127,21 @@ export type ProviderAuthModalProps = {
 
 export default function ProviderAuthModal(props: ProviderAuthModalProps) {
   const [view, setView] = useState<
-    "list" | "method" | "api" | "oauth-code" | "oauth-auto" | "external"
+    "list" | "method" | "fields" | "api" | "oauth-code" | "oauth-auto" | "external"
   >("list");
   const [selectedProviderId, setSelectedProviderId] = useState<string | null>(null);
+  const [selectedMethod, setSelectedMethod] = useState<ProviderAuthMethod | null>(null);
+  const [formInputs, setFormInputs] = useState<ProviderAnswers>({});
+  const form = providerFormState(selectedMethod?.form, formInputs);
+  const formFields = <ProviderMethodFields fields={form.visible} answer={form.answer}
+    onChange={(key, value) => setFormInputs(inputs => ({ ...inputs, [key]: value }))} />;
+  const activeAttempt = useRef<ProviderOAuthSession | null>(null);
+  const startGeneration = useRef(0);
+  const abandonAttempt = () => {
+    startGeneration.current += 1;
+    activeAttempt.current?.cancel?.();
+    activeAttempt.current = null;
+  };
   const apiKeyField = useRef<SecretFieldHandle>(null);
   const [hasApiKey, setHasApiKey] = useState(false);
   const [oauthCodeInput, setOauthCodeInput] = useState("");
@@ -142,6 +166,7 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
   const returnProviderIdRef = useRef<string | null>(null);
   const previousViewRef = useRef(view);
   const providerPollRef = useRef<number | null>(null);
+  const providerPollsInFlight = useRef(0);
   const oauthAutoPollRef = useRef<number | null>(null);
   const oauthCodeCopiedResetRef = useRef<number | null>(null);
   const autoOpenedPreferredProviderIdRef = useRef<string | null>(null);
@@ -221,7 +246,7 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
           }
           if (!isOpenAiProvider(id, provider?.name)) return true;
           if (method.type !== "oauth") return true;
-          return !isOpenAiHeadlessMethod(method);
+          return (Boolean(method.methodID) && !isDesktopRuntime()) || !isOpenAiHeadlessMethod(method);
         });
         if (entryMethods.length === 0) return [];
         return [{
@@ -280,7 +305,7 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
   const shouldStartOauthAutoPolling =
     props.open &&
     resolvedView === "oauth-auto" &&
-    oauthSession &&
+    oauthSession && !oauthSession.attemptID &&
     (!isOpenAiHeadlessSession || oauthBrowserOpened);
 
   const oauthDisplayCode = useMemo(() => {
@@ -303,6 +328,9 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
       window.clearTimeout(oauthCodeCopiedResetRef.current);
       oauthCodeCopiedResetRef.current = null;
     }
+    abandonAttempt();
+    setSelectedMethod(null);
+    setFormInputs({});
     setView("list");
     setSelectedProviderId(null);
     apiKeyField.current?.clear();
@@ -421,6 +449,7 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
 
   useEffect(() => {
     return () => {
+      abandonAttempt();
       stopOauthAutoPolling();
       stopProviderPolling();
       if (oauthCodeCopiedResetRef.current !== null) {
@@ -437,15 +466,18 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
 
   const pollProviders = async () => {
     const id = activeProviderId;
-    if (!id || pollingBusy) return;
+    if (!id || providerPollsInFlight.current > 0) return;
+    providerPollsInFlight.current += 1;
     setPollingBusy(true);
     try {
       await props.onRefreshProviders?.();
     } finally {
-      setPollingBusy(false);
+      providerPollsInFlight.current -= 1;
+      setPollingBusy(providerPollsInFlight.current > 0);
     }
     if ((props.connectedProviderIds ?? []).includes(id)) {
       handleClose();
+      props.onConnected?.(id);
     }
   };
 
@@ -459,25 +491,21 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
   };
 
   useEffect(() => {
-    if (!props.open || !isOauthView) {
+    if (!props.open || !isOauthView || oauthSession?.attemptID) {
       stopProviderPolling();
       return;
     }
     if (isActiveProviderConnected) {
       handleClose();
+      props.onConnected?.(activeProviderId);
       return;
     }
     startProviderPolling();
-  }, [isActiveProviderConnected, isOauthView, props.open]);
+  }, [isActiveProviderConnected, isOauthView, props.open, oauthSession?.attemptID]);
 
   const openOauthUrl = async (url: string) => {
     if (!url) return;
-    if (isDesktopRuntime()) {
-      await openDesktopUrl(url);
-      setOauthBrowserOpened(true);
-      return;
-    }
-    window.open(url, "_blank", "noopener,noreferrer");
+    await openDesktopUrl(url);
     setOauthBrowserOpened(true);
   };
 
@@ -543,7 +571,7 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
     startOauthAutoPolling();
   }, [shouldStartOauthAutoPolling]);
 
-  const startOauth = async (entry: ProviderAuthEntry, methodIndex?: number) => {
+  const startOauth = async (entry: ProviderAuthEntry, methodIndex?: number, answer?: ProviderAnswers) => {
     if (actionDisabled) return;
     if (!Number.isInteger(methodIndex) || methodIndex === undefined) {
       setLocalError(`No OAuth flow available for ${entry.name}.`);
@@ -554,20 +582,28 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
     setOauthSession(null);
     setOauthCodeCopied(false);
     setOauthBrowserOpened(false);
+    abandonAttempt();
+    const generation = startGeneration.current;
     try {
-      const started = await props.onSelect(entry.id, methodIndex);
+      const started = await props.onSelect(entry.id, methodIndex, answer);
+      if (generation !== startGeneration.current) { started.cancel?.(); return; }
       const selectedMethod = entry.methods.find((method) => method.methodIndex === methodIndex);
       if (!selectedMethod) {
         throw new Error(`Selected auth method is unavailable for ${entry.name}.`);
       }
       const nextSession: ProviderOAuthSession = {
         providerId: entry.id,
-        methodIndex: started.methodIndex,
+        ...started,
         methodLabel: selectedMethod.label,
-        authorization: started.authorization,
       };
+      activeAttempt.current = nextSession;
       setOauthSession(nextSession);
 
+      if (started.attemptID) {
+        setView(started.authorization.method === "code" ? "oauth-code" : "oauth-auto");
+        await openOauthUrl(started.authorization.url);
+        return;
+      }
       if (started.authorization.method === "code") {
         await openOauthUrl(started.authorization.url);
         setView("oauth-code");
@@ -589,8 +625,12 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
     if (!entry || actionDisabled) return;
     setLocalError(null);
 
+    setSelectedMethod(method);
+    setFormInputs({});
     if (method.type === "oauth") {
-      await startOauth(entry, method.methodIndex);
+      const form = providerFormState(method.form, {});
+      if (form.visible.length) { setView("fields"); return; }
+      await startOauth(entry, method.methodIndex, method.form ? form.answer : undefined);
       return;
     }
 
@@ -620,7 +660,7 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
   };
 
   const handleApiSubmit = async () => {
-    if (!selectedEntry || actionDisabled) return;
+    if (!selectedEntry || actionDisabled || !form.ready) return;
 
     const trimmed = (apiKeyField.current?.take() ?? "").trim();
     if (!trimmed) {
@@ -630,12 +670,13 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
 
     setLocalError(null);
     try {
-      await props.onSubmitApiKey(selectedEntry.id, trimmed);
+      await props.onSubmitApiKey(selectedEntry.id, trimmed, selectedMethod?.form ? form.answer : undefined);
       void reportActivationEvent("own_provider");
       toast.success(`${selectedEntry.name} connected`, {
-        description: "API key saved locally by OpenCode.",
+        description: props.renderPicker ? "API key saved on this device." : "API key saved locally by OpenCode.",
       });
       props.onClose();
+      props.onConnected?.(selectedEntry.id);
     } catch (error) {
       const message = error instanceof Error ? error.message : "Failed to save API key";
       setLocalError(message);
@@ -667,6 +708,7 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
       void reportActivationEvent("own_provider");
       toast.success(result);
       props.onClose();
+      props.onConnected?.(CLAUDE_AGENT_PROVIDER_ID);
     } catch {
     }
   };
@@ -684,6 +726,7 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
   };
 
   const handleBack = () => {
+    abandonAttempt();
     if (resolvedView === "oauth-code" || resolvedView === "oauth-auto") {
       if ((selectedEntry?.methods.length ?? 0) > 1) {
         setView("method");
@@ -704,7 +747,7 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
       return;
     }
 
-    if (resolvedView === "api" && (selectedEntry?.methods.length ?? 0) > 1) {
+    if ((resolvedView === "api" || resolvedView === "fields") && (selectedEntry?.methods.length ?? 0) > 1) {
       setView("method");
       apiKeyField.current?.clear();
     setHasApiKey(false);
@@ -826,6 +869,16 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
     );
   };
 
+  if (props.renderPicker && props.open && resolvedView === "list") {
+    return props.renderPicker({
+      personal: entries, error: errorMessage ?? null, onClose: handleClose, onConnected: props.onConnected,
+      onPersonal: id => {
+        const entry = entries.find(item => item.id === id);
+        if (entry) handleEntrySelect(entry);
+      },
+    });
+  }
+
   return (
     <Dialog
       open={props.open}
@@ -837,10 +890,10 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
         initialFocus={() => isMobile ? titleRef.current : searchInputRef.current ?? titleRef.current}
         className="flex max-h-[min(680px,calc(100dvh-2rem))] min-h-0 w-[calc(100vw-2rem)] max-w-[34rem] flex-col overflow-hidden sm:max-w-[34rem]">
         <DialogHeader className="pr-8">
-          <DialogTitle ref={titleRef} tabIndex={-1}>Connect a provider</DialogTitle>
-          <DialogDescription className="text-pretty">
+          <DialogTitle ref={titleRef} tabIndex={-1}>{props.renderPicker ? "Add provider just for me" : "Connect a provider"}</DialogTitle>
+          {!props.renderPicker ? <DialogDescription className="text-pretty">
             Connects a provider on this device only.{props.organizationName ? ` Providers from ${props.organizationName} are already included and managed in Den.` : ""}
-          </DialogDescription>
+          </DialogDescription> : null}
         </DialogHeader>
 
         <div className="flex min-h-0 flex-1 flex-col gap-4">
@@ -1037,6 +1090,7 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
                       </button>
                     </div>
                   ) : null}
+                  {formFields}
                   <SecretTextInput
                     id="provider-auth-api-key"
                     label="API key"
@@ -1066,7 +1120,19 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
               ) : null}
 
 
-              {resolvedView === "oauth-code" && selectedEntry && oauthSession ? (
+              {resolvedView === "fields" && selectedEntry && selectedMethod && <form className="space-y-3" onSubmit={event => {
+                event.preventDefault();
+                if (form.ready) void startOauth(selectedEntry, selectedMethod.methodIndex, form.answer);
+              }}>
+                {formFields}
+                <Button type="submit" disabled={!form.ready || actionDisabled}>Continue to sign in</Button>
+              </form>}
+              {isOauthView && selectedEntry && oauthSession?.attemptID && <NativeOAuthPanel key={oauthSession.attemptID}
+                name={selectedEntry.name} session={oauthSession}
+                check={code => props.onSubmitOAuth(oauthSession.providerId, oauthSession.methodIndex, code, oauthSession.attemptID)}
+                openBrowser={() => openOauthUrl(oauthSession.authorization.url)}
+                onBack={handleBack} onConnected={() => { activeAttempt.current = null; handleClose(); props.onConnected?.(selectedEntry.id); }} />}
+              {resolvedView === "oauth-code" && selectedEntry && oauthSession && !oauthSession.attemptID ? (
                 <div className="rounded-xl border border-gray-6/40 bg-gray-2/50 shadow-sm p-5 space-y-4">
                   <div className="flex items-center justify-between gap-4">
                     <div>
@@ -1124,7 +1190,7 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
                 </div>
               ) : null}
 
-              {resolvedView === "oauth-auto" && selectedEntry && oauthSession ? (
+              {resolvedView === "oauth-auto" && selectedEntry && oauthSession && !oauthSession.attemptID ? (
                 <div className="rounded-xl border border-gray-6/40 bg-gray-2/50 shadow-sm p-5 space-y-4">
                   <div className="flex items-center justify-between gap-4">
                     <div>
@@ -1210,7 +1276,7 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
             {props.submitting ? submittingLabel() : null}
           </div>
           <div className="flex w-full items-center gap-2">
-            {(resolvedView === "api" || resolvedView === "external") && selectedEntry ? (
+            {(resolvedView === "api" || resolvedView === "fields" || resolvedView === "external") && selectedEntry ? (
               <Button variant="outline" onClick={handleBack} disabled={actionDisabled || (resolvedView === "external" && (claudeChecking || claudeSigningIn))}>
                 <ChevronLeft className="size-4" />
                 Back
@@ -1224,7 +1290,7 @@ export default function ProviderAuthModal(props: ProviderAuthModalProps) {
               Close
             </DialogClose>
             {resolvedView === "api" && selectedEntry ? (
-              <Button onClick={handleApiSubmit} disabled={actionDisabled || !hasApiKey}>
+              <Button onClick={handleApiSubmit} disabled={actionDisabled || !hasApiKey || !form.ready}>
                 {props.submitting ? (
                   <>
                     <Loader2 className="size-4 animate-spin" />

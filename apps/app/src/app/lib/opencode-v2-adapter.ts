@@ -1,3 +1,7 @@
+import { GATEWAY_QUOTA_ADAPTER, inferenceErrorTransportMetadata, PROVIDER_BUDGET_ERROR_CODE } from "@openwork/types/den/inference";
+import { readGatewayUsageScope } from "./gateway-usage-scope";
+import { resolveDenBaseUrls } from "./den";
+import { PLUGIN_AGENT_PREFIX, PLUGIN_AGENT_RPC } from "@openwork/types/plugin-agents";
 import { readAgentForm, type AgentForm } from "@openwork/types/agent-form";
 import type {
   Agent,
@@ -24,7 +28,7 @@ import { featureAnalytics } from "./analytics";
 import { nativeSkillAnalyticsIdentity } from "@openwork/product-analytics";
 import { AUTO_ROUTER_SESSION_ROUTES_KEY, autoRouterReplyRoutes } from "@openwork/types/den/auto-router";
 import { SESSION_LINK_METADATA_KEY, SESSION_PROMPT_SENDER_KEY, readSessionLink, sessionLinkMetadata, type SessionLink } from "@openwork/types/session-link";
-import type { OpenworkSessionHistory } from "./openwork-server";
+import { parseOpenworkWorkspaceIdFromUrl, type OpenworkSessionHistory } from "./openwork-server";
 import { isDesktopRuntime } from "./runtime-env";
 import type { McpStatusMap, OpencodeEvent } from "../types";
 import { normalizeDirectoryPath } from "../utils";
@@ -37,7 +41,7 @@ import {
   fileMentionInstruction,
   mentionText,
 } from "../../react-app/domains/session/surface/composer/sent-message-tokens";
-import { readShowThinkingPreference } from "../../react-app/kernel/local-preferences-storage";
+import { readActivitySummaryPreference, readShowThinkingPreference } from "../../react-app/kernel/local-preferences-storage";
 import {
   BACKGROUND_SHELL_FINISHED_EVENT,
   BACKGROUND_SHELL_NOTICE_KEY,
@@ -49,6 +53,10 @@ import {
   backgroundShellNoticeLabel,
   readBackgroundShellCompletion,
   readEngineShell,
+  readWorkspaceRunningJob,
+  type WorkspaceRunningJob,
+  SESSION_JOB_UPDATED,
+  type RunningJob,
   type BackgroundShellNotice,
   type EngineShell,
 } from "./background-shell-tasks";
@@ -309,6 +317,7 @@ export type V2MappedMessage = {
       completed?: number;
     };
     error?: UnknownError | ApiError;
+    stopped?: true;
     model?: ModelBinding & { variant?: string };
     modelID?: string;
     providerID?: string;
@@ -590,6 +599,8 @@ export function engineCanArchive(version: string | undefined): boolean {
   return major > 2 || (major === 2 && Number(match[2]) >= 1);
 }
 
+type OpenworkSessionTime = Session["time"] & { busy?: number; idle?: number };
+
 function mapV2Session(value: unknown, directory: string | undefined, eventCreated?: number, showArchived = false): Session | null {
   const data = responseData(value);
   if (!isRecord(data)) return null;
@@ -601,6 +612,15 @@ function mapV2Session(value: unknown, directory: string | undefined, eventCreate
   const created = readNumber(time, "created") ?? readNumber(source, "created") ?? eventCreated ?? 0;
   const updated = readNumber(time, "updated") ?? readNumber(source, "updated") ?? created;
   const archived = showArchived ? readNumber(time, "archived") : undefined;
+  const busy = readNumber(time, "busy");
+  const idle = readNumber(time, "idle");
+  const mappedTime: OpenworkSessionTime = {
+    created,
+    updated,
+    ...(archived === undefined ? {} : { archived }),
+    ...(busy !== undefined && busy > 0 ? { busy } : {}),
+    ...(idle !== undefined && idle > 0 ? { idle } : {}),
+  };
   const parentID = readString(source, "parentID");
   const model = readRecord(source, "model");
   const modelID = readString(model, "id") ?? readString(model, "modelID");
@@ -615,7 +635,7 @@ function mapV2Session(value: unknown, directory: string | undefined, eventCreate
     directory: readString(source, "openworkHomeDirectory") ?? readString(source, "directory") ?? readString(location, "directory") ?? directory ?? "",
     title: readString(source, "title") || `New session - ${new Date(created).toISOString()}`,
     version: readString(source, "version") ?? "v2",
-    time: { created, updated, ...(archived === undefined ? {} : { archived }) },
+    time: mappedTime,
     ...(parentID ? { parentID } : {}),
     ...(providerID && modelID ? {
       model: { providerID, id: modelID, ...(variant ? { variant } : {}) },
@@ -802,9 +822,10 @@ export function codeModeConnectionParts(part: ToolPart): ToolPart[] {
     const input = readRecord(entry, "input") ?? {};
     const status = readString(entry, "status");
     if (status === "completed") {
-      const output = toolOutput(undefined, entry.output);
+      const result = isRecord(entry.output) && Array.isArray(entry.output.content) ? entry.output : null;
+      const output = result ? toolOutput(result.content, result.structuredContent) : toolOutput(undefined, entry.output);
       return [{ ...base, state: { status, input, output, title: tool, time,
-        metadata: { openworkMcpResult: isRecord(entry.output) && Array.isArray(entry.output.content) ? entry.output : { content: [{ type: "text", text: output }], structuredContent: entry.output, ...(isRecord(entry.output) && isRecord(entry.output.launch) ? { _meta: { "openwork/mcpApp": entry.output.launch } } : {}) } } } }];
+        metadata: { openworkMcpResult: result ?? { content: [{ type: "text", text: output }], structuredContent: entry.output, ...(isRecord(entry.output) && isRecord(entry.output.launch) ? { _meta: { "openwork/mcpApp": entry.output.launch } } : {}) } } } }];
     }
     const error = readString(entry, "error");
     return status === "error" && error ? [{ ...base, state: { status, input, error, metadata: {}, time } }] : [];
@@ -1090,6 +1111,7 @@ function mapV2Message(
       ...(role === "assistant" && error
         ? { error: mapV2SessionError(error) }
         : {}),
+      ...(role === "assistant" && rawError && !error ? { stopped: true as const } : {}),
     },
     parts,
   };
@@ -1236,7 +1258,7 @@ export function mapV2Agent(value: unknown): Agent | null {
     mode,
     hidden: value.hidden === true,
     permission: [],
-    options: {},
+    options: id.startsWith(PLUGIN_AGENT_PREFIX) ? { displayName: readString(value, "name") } : {},
     ...(description ? { description } : {}),
     ...(color ? { color } : {}),
   };
@@ -1264,6 +1286,28 @@ function mapDefaultModels(value: unknown): Record<string, string> {
   return defaults;
 }
 
+export function readManagedGatewayUrl(value: string): URL | null {
+  try {
+    const url = new URL(value);
+    return (url.protocol === "https:" || url.protocol === "http:") && !url.username && !url.password ? url : null;
+  } catch { return null; }
+}
+
+type VerifiedBridgeRoute = { scope: ReturnType<typeof readGatewayUsageScope>; route: URL; requestUrl: string };
+const bridgeRoutes = new WeakMap<object, VerifiedBridgeRoute>();
+
+export function rememberVerifiedGatewayBridge(error: object, binding: VerifiedBridgeRoute) {
+  if (binding.scope === readGatewayUsageScope()) bridgeRoutes.set(error, binding);
+}
+
+export function readVerifiedGatewayBridge(error: unknown): VerifiedBridgeRoute | undefined {
+  const binding = error && typeof error === "object" ? bridgeRoutes.get(error) : undefined;
+  return binding?.scope === readGatewayUsageScope() ? binding : undefined;
+}
+
+type BudgetReceipt = { providerId: string; url: string; mac: string; nonce: string };
+const budgetReceipts = new WeakMap<object, BudgetReceipt>();
+
 export function mapV2SessionError(value: unknown): UnknownError | ApiError {
   const data = readRecord(value, "data") ?? value;
   const reportedStatus = readNumber(data, "statusCode") ?? readNumber(data, "status");
@@ -1273,15 +1317,45 @@ export function mapV2SessionError(value: unknown): UnknownError | ApiError {
   const responseBody = readString(data, "responseBody") ?? readString(value, "responseBody")
     ?? readString(readRecord(data, "response"), "body") ?? readString(readRecord(value, "response"), "body");
   if (statusCode !== undefined) {
+    const metadata = inferenceErrorTransportMetadata(value);
     const rawHeaders = readRecord(data, "responseHeaders");
     const responseHeaders: Record<string, string> = {};
     for (const [key, header] of Object.entries(rawHeaders ?? {})) {
       if (typeof header === "string") responseHeaders[key] = header;
     }
-    return { name: "APIError", data: {
-      message: errorMessage(data), statusCode, responseBody, responseHeaders,
+    let body = responseBody;
+    let receipt: BudgetReceipt | undefined;
+    if (statusCode === 429 && body && body.length <= 16_384 && body.includes('"openwork_transport"')) {
+      try {
+        const parsed: unknown = JSON.parse(body);
+        if (isRecord(parsed) && "openwork_transport" in parsed) {
+          const { openwork_transport: transport, ...rest } = parsed;
+          const quota = readRecord(rest, "error");
+          if (isRecord(transport) && quota?.code === PROVIDER_BUDGET_ERROR_CODE && quota.type === "usage_limit_error"
+            && quota.source === "openwork_gateway" && quota.adapter === GATEWAY_QUOTA_ADAPTER && quota.provider_id === transport.providerId
+            && typeof transport.url === "string" && transport.url.length <= 1024 && typeof transport.mac === "string"
+            && /^[a-f0-9]{64}$/.test(transport.mac) && typeof transport.nonce === "string" && /^[a-f0-9]{24}$/.test(transport.nonce)
+            && typeof transport.providerId === "string") {
+            receipt = { providerId: transport.providerId, url: transport.url, mac: transport.mac, nonce: transport.nonce };
+          }
+          body = JSON.stringify(rest);
+        }
+      } catch {}
+    }
+    const mapped: ApiError = { name: "APIError", data: {
+      message: errorMessage(data), statusCode, responseBody: body, responseHeaders, ...(Object.keys(metadata).length ? { metadata } : {}),
       isRetryable: isRecord(data) && data.isRetryable === true,
     } };
+    if (receipt && Object.entries(responseHeaders).every(([name, value]) => {
+      switch (name.toLowerCase()) {
+        case "retry-after": return false;
+        case "x-openwork-error-code": return value === PROVIDER_BUDGET_ERROR_CODE;
+        case "x-openwork-usage-state": return value === "blocked";
+        case "x-should-retry": return value === "false";
+        default: return true;
+      }
+    })) budgetReceipts.set(mapped, receipt);
+    return mapped;
   }
   return { name: "UnknownError", data: { message: errorMessage(value) } };
 }
@@ -1588,6 +1662,15 @@ export function translateV2Event(
   if (!type) return null;
   const properties = eventProperties(value);
   const sessionID = readSessionID(properties);
+
+  if (type === SESSION_JOB_UPDATED) {
+    const info = readRecord(properties, "info");
+    const owner = readString(info, "sessionID");
+    if (!owner) return null;
+    const jobId = readString(info, "id");
+    const status = readString(info, "status");
+    return [{ type, properties: { sessionID: owner, ...(jobId && status ? { info } : {}) } }];
+  }
 
   if (type === "session.shell.started" || type === "session.shell.ended") {
     return sessionID && readRecord(readRecord(properties, "shell"), "metadata")?.background !== true
@@ -2080,6 +2163,7 @@ function translateV2Events(
   taskSessions: TaskSessionAssociations,
   directory?: string,
   onCatalogChanged?: (directory: string | undefined, reason?: "native") => void,
+  verifyBudgetReceipt?: (sessionID: string, error: unknown, signal?: AbortSignal) => Promise<void>,
 ): AsyncGenerator<OpencodeEvent> {
   const reader = response.body?.getReader();
   const decoder = new TextDecoder();
@@ -2194,6 +2278,12 @@ function translateV2Events(
           const translated = translateV2Event(event, state);
           if (!translated) continue;
           for (const item of translated) {
+            if (item.type === "session.execution.failed" && isRecord(item.properties)) {
+              const sessionId = readSessionID(item.properties);
+              if (sessionId && item.properties.error && typeof item.properties.error === "object" && budgetReceipts.has(item.properties.error)) {
+                await verifyBudgetReceipt?.(sessionId, item.properties.error, signal);
+              }
+            }
             if (stopped) return;
             if (item.type === "session.deleted") {
               const sessionID = readString(item.properties, "sessionID");
@@ -2383,6 +2473,42 @@ export function createClientV2(
   const taskSessions = taskSessionAssociations(baseUrl);
   const permissionSessionByRequestID = new Map<string, string>();
   const questionFormsByID = new Map<string, NonNullable<ReturnType<typeof mapV2Question>>>();
+  const workspaceMount = /\/workspace\/[^/]+\/opencode2$/.test(baseUrl) ? parseOpenworkWorkspaceIdFromUrl(baseUrl) : null;
+
+  const verifyBudgetReceipt = async (sessionId: string, error: unknown, signal?: AbortSignal) => {
+    if (!workspaceMount || !auth.token || !error || typeof error !== "object") return;
+    const receipt = budgetReceipts.get(error);
+    if (!receipt || !/^ses_[A-Za-z0-9_-]{1,128}$/.test(sessionId)) return;
+    const scope = readGatewayUsageScope();
+    if (!scope.token || !scope.organizationId) return;
+    const expectedApiBase = resolveDenBaseUrls(scope).apiBaseUrl;
+    try {
+      const deadline = AbortSignal.timeout(2500);
+      const encoder = new TextEncoder();
+      const key = await crypto.subtle.importKey("raw", encoder.encode(scope.token), { name: "HMAC", hash: "SHA-256" }, false, ["sign"]);
+      const proof = await crypto.subtle.sign("HMAC", key, encoder.encode(`provider-budget-scope:${receipt.mac}`));
+      const scopeProof = Array.from(new Uint8Array(proof), byte => byte.toString(16).padStart(2, "0")).join("");
+      if (scope !== readGatewayUsageScope()) return;
+      const verifyUrl = `${baseUrl.slice(0, -"opencode2".length)}v2-provider-budget-transport/${encodeURIComponent(sessionId)}`;
+      const response = await fetchImpl(new Request(verifyUrl, {
+        method: "POST", redirect: "error", headers: { Authorization: `Bearer ${auth.token}`, "Content-Type": "application/json" },
+        body: JSON.stringify({ receipt, scopeProof }), signal: signal ? AbortSignal.any([signal, deadline]) : deadline,
+      }));
+      if (!response.ok) return;
+      const binding: unknown = await response.json();
+      if (!isRecord(binding) || binding.workspaceId !== workspaceMount || binding.organizationId !== scope.organizationId
+        || binding.apiBaseUrl !== expectedApiBase || typeof binding.route !== "string" || typeof binding.url !== "string"
+        || binding.url !== receipt.url || signal?.aborted || deadline.aborted) return;
+      const route = readManagedGatewayUrl(binding.route);
+      if (!route || route.protocol !== "http:" || route.hostname !== "127.0.0.1" || !route.port || route.search || route.hash
+        || route.pathname !== `/api/v1/providers/${receipt.providerId}` || !binding.url.startsWith(`${route.href}/`)) return;
+      rememberVerifiedGatewayBridge(error, { scope, route, requestUrl: binding.url });
+    } catch {}
+  };
+
+  const verifyMessageBudgetReceipt = (message: V2MappedMessage, signal?: AbortSignal) => {
+    if ("error" in message.info) return verifyBudgetReceipt(message.info.sessionID, message.info.error, signal);
+  };
 
   const request = async (
     method: string,
@@ -2416,6 +2542,14 @@ export function createClientV2(
     }
     return result;
   };
+  const refreshPluginAgents = async (signal?: AbortSignal) =>
+    request("POST", `/api/rpc/${PLUGIN_AGENT_RPC}/refresh`, { input: {} }, signal);
+  let lastDiscovery = 0;
+  const discoverPluginAgents = async () => {
+    if (Date.now() - lastDiscovery < 10_000) return;
+    const result = await refreshPluginAgents().catch(() => null);
+    if (result?.response.ok) lastDiscovery = Date.now();
+  };
   const sessionAgents = new Map<string, string | undefined>();
   const resolvePromptAgent = async (
     sessionID: string,
@@ -2431,6 +2565,18 @@ export function createClientV2(
     }
     const wanted = picked ?? current;
     if (!wanted) return { current, known: true };
+    if (picked?.startsWith(PLUGIN_AGENT_PREFIX)) {
+      const refreshed = await refreshPluginAgents(signal);
+      if (!refreshed.response.ok) return { failed: refreshed };
+      const catalog = await readAgentCatalog(signal);
+      if (!catalog.response.ok) return { failed: catalog };
+      if (!agentCatalog.some(agent => agent.name === picked && !agent.hidden && agent.mode !== "subagent")) {
+        return { failed: {
+          request: catalog.request, response: new Response(null, { status: 409 }),
+          payload: { name: "AgentUnavailable", message: "This agent is no longer available. Choose another agent. Nothing was sent." },
+        } };
+      }
+    }
     if (!agentCatalog.some((agent) => agent.name === wanted) && !agentsMissingFromCatalog.has(wanted)) {
       const agents = await readAgentCatalog(signal);
       if (!agents.response.ok) return { failed: agents };
@@ -2623,6 +2769,35 @@ export function createClientV2(
     return failedResult({ ...result, payload: { name: "InvalidV2SessionResponse" } });
   };
 
+  const setSessionSideChatOwnership = async (sessionId: string, parentId: string, owned: boolean): Promise<void> => {
+    const path = `/api/session/${encodeURIComponent(sessionId)}`;
+    const readMetadata = async () => {
+      const response = await request("GET", path);
+      if (!response.response.ok) throw new Error("Could not read side chat metadata.");
+      const data = responseData(response.payload);
+      return readRecord(readRecord(data, "info") ?? data, "metadata") ?? {};
+    };
+    const metadata = await readMetadata();
+    const link = readSessionLink(metadata[SESSION_LINK_METADATA_KEY]);
+    if (link?.kind !== "side" || link.parentID !== parentId) {
+      if (owned) throw new Error("The side chat no longer has that parent.");
+      return;
+    }
+    if (Boolean(link.owned) === owned) return;
+    const oldLink = readRecord(metadata, SESSION_LINK_METADATA_KEY) ?? {};
+    const { owned: _owned, ...standaloneLink } = oldLink;
+    const nextLink = owned ? { ...standaloneLink, kind: "side", parentID: parentId, owned: true } : standaloneLink;
+    const saved = await request("PATCH", path, { metadata: { ...metadata, [SESSION_LINK_METADATA_KEY]: nextLink } });
+    const verifiedLink = saved.response.ok ? readSessionLink((await readMetadata())[SESSION_LINK_METADATA_KEY]) : undefined;
+    if (verifiedLink?.kind !== "side" || verifiedLink.parentID !== parentId || Boolean(verifiedLink.owned) !== owned) {
+      throw new Error(owned ? "Could not restore side chat ownership." : "Could not sync side chat promotion.");
+    }
+  };
+  const clearSessionSideChatOwnership = (sessionId: string, parentId: string): Promise<void> =>
+    setSessionSideChatOwnership(sessionId, parentId, false);
+  const restoreSessionSideChatOwnership = (sessionId: string, parentId: string): Promise<void> =>
+    setSessionSideChatOwnership(sessionId, parentId, true);
+
   const createSession = async (
     parameters: SessionCreateParameters = {},
     options?: RequestOptions,
@@ -2724,7 +2899,10 @@ export function createClientV2(
       );
       if (!result.response.ok) return failedResult(result);
       const mapped = mapV2Message(responseData(result.payload), parameters.sessionID, taskSessions);
-      if (mapped) return successfulResult(result, mapped);
+      if (mapped) {
+        await verifyMessageBudgetReceipt(mapped, options?.signal);
+        return successfulResult(result, mapped);
+      }
       return failedResult({ ...result, payload: { name: "InvalidV2MessageResponse" } });
     },
     messages: async (
@@ -2767,10 +2945,13 @@ export function createClientV2(
         if (typeof next === "string" && seen.has(next)) {
           return failedResult({ ...result, payload: { name: "InvalidV2MessagePageResponse", message: "Session history pagination cursor did not advance." } });
         }
-        data.push(...items.flatMap((item) => {
+        const page = items.flatMap((item) => {
           const mapped = mapV2Message(item, parameters.sessionID, taskSessions);
           return mapped ? [mapped] : [];
-        }));
+        });
+        await Promise.all(page.map(message => verifyMessageBudgetReceipt(message, options?.signal)));
+        options?.signal?.throwIfAborted();
+        data.push(...page);
         if (limit !== undefined) {
           return {
             ...successfulResult(result, hasCursor ? data.toReversed() : data),
@@ -2899,7 +3080,7 @@ export function createClientV2(
           ...(parameters.messageID ? { id: parameters.messageID } : {}),
           delivery: "steer",
           ...(skills.length ? { skills } : {}),
-          metadata: { openwork: { showReasoning: readShowThinkingPreference() } },
+          metadata: { openwork: { showReasoning: readShowThinkingPreference(), ...(readActivitySummaryPreference() ? { activitySummary: true } : {}) } },
         },
         options?.signal,
       );
@@ -3250,7 +3431,7 @@ export function createClientV2(
           stream: translateV2Events(response, options?.signal, async (sessionID, signal) => {
             const result = await request("GET", `/api/session/${encodeURIComponent(sessionID)}`, undefined, signal);
             return result.response.ok ? mapV2Session(result.payload, undefined) : null;
-          }, taskSessions, directory, (eventDirectory, reason) => dispatchProviderCatalogChanged({ baseUrl, directory: eventDirectory ?? directory, ...(reason ? { reason } : {}) })),
+          }, taskSessions, directory, (eventDirectory, reason) => dispatchProviderCatalogChanged({ baseUrl, directory: eventDirectory ?? directory, ...(reason ? { reason } : {}) }), verifyBudgetReceipt),
         };
       },
     },
@@ -3269,6 +3450,47 @@ export function createClientV2(
   Object.assign(compatibilityClient.mcp, adapter.mcp);
   Object.assign(compatibilityClient.event, adapter.event);
   v2Clients.add(compatibilityClient);
+  const fetchRunningJobs = async (sessionId?: string, options?: RequestOptions): Promise<FieldsResult<WorkspaceRunningJob[]>> => {
+    const query = new URLSearchParams({ status: "running" });
+    if (sessionId !== undefined) query.set("sessionID", sessionId);
+    if (directory) query.set("location[directory]", directory);
+    const result = await request("GET", `/api/experimental/job?${query}`, undefined, options?.signal);
+    if (!result.response.ok) return failedResult(result);
+    if (!Array.isArray(responseData(result.payload))) return failedResult({ ...result, payload: { name: "InvalidV2JobListResponse" } });
+    return successfulResult(result, responseItems(result.payload).flatMap((item) => {
+      const entry = readWorkspaceRunningJob(item);
+      return entry && (sessionId === undefined || entry.sessionId === sessionId) ? [entry] : [];
+    }));
+  };
+
+  const listRunningWorkspaceJobs = (options?: RequestOptions) => fetchRunningJobs(undefined, options);
+  const listRunningJobs = async (sessionId: string, options?: RequestOptions): Promise<FieldsResult<RunningJob[]>> => {
+    const result = await fetchRunningJobs(sessionId, options);
+    return result.data === undefined ? result : { ...result, data: result.data.map(({ job }) => job) };
+  };
+
+  const cancelRunningJob = async (sessionId: string, jobId: string): Promise<FieldsResult<void>> => {
+    const current = await listRunningJobs(sessionId);
+    if (current.data === undefined) return current;
+    if (!current.data.some(job => job.id === jobId)) throw new Error("This job is no longer running in this conversation.");
+    return mutation(request("POST", `/api/experimental/job/${encodeURIComponent(jobId)}/cancel${locationQuery}`));
+  };
+
+  const listUndeliveredInput = async (sessionID: string, options?: RequestOptions): Promise<FieldsResult<UndeliveredInput[]>> => {
+    const result = await request("GET", `/api/session/${encodeURIComponent(sessionID)}/inbox`, undefined, options?.signal);
+    if (!result.response.ok) return failedResult(result);
+    if (!Array.isArray(responseData(result.payload))) return failedResult({ ...result, payload: { name: "InvalidV2InboxResponse" } });
+    return successfulResult(result, responseItems(result.payload).flatMap((item) => {
+      const id = readString(item, "id");
+      const text = readString(readRecord(item, "payload"), "text");
+      if (!id || readString(item, "type") !== "user" || text === undefined) return [];
+      return [{ id, text: splitV2Prompt(text).segments.map((segment) => segment.kind === "attachment" ? "" : segment.text).join("").trim() }];
+    }));
+  };
+
+  const cancelUndeliveredInput = (sessionID: string, inboxID: string, options?: RequestOptions): Promise<FieldsResult<void>> =>
+    mutation(request("DELETE", `/api/session/${encodeURIComponent(sessionID)}/inbox/${encodeURIComponent(inboxID)}`, undefined, options?.signal));
+
   const listRunningShells = async (options?: RequestOptions): Promise<FieldsResult<EngineShell[]>> => {
     const query = directory ? `?${new URLSearchParams({ "location[directory]": directory }).toString()}` : "";
     const result = await request("GET", `/api/shell${query}`, undefined, options?.signal);
@@ -3297,14 +3519,94 @@ export function createClientV2(
     return successfulResult(result, undefined);
   };
 
+  type IntegrationRef = { integrationID: string };
+  type IntegrationAttempt = IntegrationRef & { attemptID: string };
+  type FormInput = { answer?: Record<string, unknown> };
+  const integrationPath = ({ integrationID }: IntegrationRef) => "/api/integration/" + encodeURIComponent(integrationID);
+  const attemptPath = (ref: IntegrationAttempt) => integrationPath(ref) + "/connect/oauth/" + encodeURIComponent(ref.attemptID);
+  const locationQuery = directory ? "?" + new URLSearchParams({ "location[directory]": directory }) : "";
+  const integrationRequest = (method: string, path: string, body?: Record<string, unknown>, options?: RequestOptions) =>
+    request(method, path + locationQuery, body, options?.signal);
+
+  const mutation = async (pending: Promise<TransportResult>): Promise<FieldsResult<void>> => {
+    const result = await pending;
+    if (!result.response.ok) return failedResult(result);
+    return result.response.status === 204
+      ? successfulResult(result, undefined)
+      : failedResult({ ...result, payload: { name: "InvalidIntegrationResponse" } });
+  };
+
+  const integration = {
+    list: async (options?: RequestOptions): Promise<FieldsResult<unknown[]>> => {
+      const read = () => integrationRequest("GET", "/api/integration", undefined, options);
+      let result = await read();
+      for (const delay of [250, 750, 1500]) {
+        const items = responseData(result.payload);
+        if (!result.response.ok || !Array.isArray(items) || items.length > 0) break;
+        await new Promise((resolve) => setTimeout(resolve, delay));
+        result = await read();
+      }
+      if (!result.response.ok) return failedResult(result);
+      const items = responseData(result.payload);
+      return Array.isArray(items)
+        ? successfulResult(result, items)
+        : failedResult({ ...result, payload: { name: "InvalidIntegrationCatalog" } });
+    },
+    connectKey: ({ key, answer, ...ref }: IntegrationRef & FormInput & { key: string }, options?: RequestOptions) =>
+      mutation(integrationRequest("POST", integrationPath(ref) + "/connect/key", { key, answer }, options)),
+    connectOAuth: async ({ methodID, answer, ...ref }: IntegrationRef & FormInput & { methodID: string }, options?: RequestOptions) => {
+      const result = await integrationRequest("POST", integrationPath(ref) + "/connect/oauth", { methodID, answer }, options);
+      if (!result.response.ok) return failedResult<unknown>(result);
+      const attempt = responseData(result.payload);
+      return isRecord(attempt) && readString(attempt, "attemptID") && readString(attempt, "url") && (attempt.mode === "auto" || attempt.mode === "code")
+        ? successfulResult(result, attempt)
+        : failedResult<unknown>({ ...result, payload: { name: "InvalidOAuthAttempt" } });
+    },
+    oauthStatus: async (ref: IntegrationAttempt, options?: RequestOptions) => {
+      const result = await integrationRequest("GET", attemptPath(ref), undefined, options);
+      if (!result.response.ok) return failedResult<unknown>(result);
+      const entry = responseData(result.payload);
+      return isRecord(entry) && ["pending", "complete", "failed", "expired"].includes(readString(entry, "status") ?? "")
+        ? successfulResult(result, entry)
+        : failedResult<unknown>({ ...result, payload: { name: "InvalidOAuthStatus" } });
+    },
+    completeOAuth: ({ code, ...ref }: IntegrationAttempt & { code: string }, options?: RequestOptions) =>
+      mutation(integrationRequest("POST", attemptPath(ref) + "/complete", { code }, options)),
+    cancelOAuth: (ref: IntegrationAttempt, options?: RequestOptions) =>
+      mutation(integrationRequest("DELETE", attemptPath(ref), undefined, options)),
+    disconnect: (ref: IntegrationRef, options?: RequestOptions) =>
+      mutation(integrationRequest("DELETE", integrationPath(ref) + "/connections", undefined, options)),
+  };
+
+  const providerTarget = { client: compatibilityClient, baseUrl, integration };
+  const forProviderWorkspace = (workspaceID: string | null): typeof providerTarget | null => {
+    if (!isOpencodeV2BaseUrl(baseUrl)) return providerTarget;
+    const mountedWorkspace = parseOpenworkWorkspaceIdFromUrl(baseUrl);
+    if (mountedWorkspace) return !workspaceID || workspaceID === mountedWorkspace ? providerTarget : null;
+    if (!workspaceID) return null;
+    const mount = baseUrl.replace(/\/opencode2$/, "/workspace/" + encodeURIComponent(workspaceID) + "/opencode2");
+    const scoped = createClientV2(mount, directory, auth);
+    return { client: scoped, baseUrl: mount, integration: scoped.integration };
+  };
+
   const client = Object.assign(compatibilityClient, {
+    discoverPluginAgents,
+    refreshPluginAgents,
+    integration, forProviderWorkspace,
+    listRunningJobs,
+    listRunningWorkspaceJobs,
+    cancelRunningJob,
     listRunningShells,
     removeBackgroundShell,
+    listUndeliveredInput,
+    cancelUndeliveredInput,
     generateWithSmallModel,
     generateFromSession,
     sessionRunEnd,
     sessionLastTurn,
     addSessionNote,
+    clearSessionSideChatOwnership,
+    restoreSessionSideChatOwnership,
     listSessionsPage: session.list, listMessagesPage: session.messages,
     listSessionQuestions: (parameters: SessionParameters, options?: RequestOptions) => listQuestions(parameters, options),
     replySessionQuestion: (parameters: SessionParameters & { requestID: string; answers: string[][] }, options?: RequestOptions) =>
@@ -3318,3 +3620,5 @@ export function createClientV2(
 }
 
 export type OpencodeV2Client = ReturnType<typeof createClientV2>;
+
+export type UndeliveredInput = { id: string; text: string };

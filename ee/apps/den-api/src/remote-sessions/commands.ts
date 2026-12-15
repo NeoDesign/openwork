@@ -12,6 +12,7 @@ import { db } from "../db.js"
 import { automationUpdateChangedRows } from "../automations/update-result.js"
 import { signalRemoteSessionCommandUpdated, signalRemoteSessionUserUpdate, signalRemoteSessionWork } from "./work-signal.js"
 import { deleteRemoteSessionTailsForCommands, saveRemoteSessionTail } from "./tails.js"
+import { classifyUnchangedSessionReport, type RemoteSessionReportResult } from "./report-result.js"
 
 export const DEFAULT_TTL_MS = 10 * 60_000
 const SESSION_COMMAND_LIMIT = 20
@@ -160,7 +161,7 @@ type ReportInput = RemoteSessionCommandSessionReport & {
   runnerId: string
 }
 
-export type RemoteSessionReportResult = "reported" | "not_found" | "conflict"
+export type { RemoteSessionReportResult } from "./report-result.js"
 
 export type RemoteSessionDesktopSession = {
   commandId: string
@@ -221,6 +222,13 @@ export interface RemoteSessionCommandStore {
     now: number
     limit: number
   }): Promise<RemoteSessionCommand[]>
+  bindParentIfUnbound?(input: {
+    organizationId: string
+    createdByUserId: string
+    commandId: string
+    parentSessionId: string
+    parentWorkspaceId?: string | null
+  }): Promise<boolean>
   detach(input: {
     organizationId: string
     runner?: { ownerMemberId: string; runnerId: string }
@@ -665,12 +673,12 @@ export const databaseRemoteSessionCommandStore: RemoteSessionCommandStore = {
       }
       return "reported"
     }
-    const existing = await db.$primary.select().from(RemoteSessionCommandTable).where(scope).limit(1)
-    const row = existing[0]
-    if (!row) return "not_found"
-    if (row.status === "delivered" && row.claimed_by_runner_id === input.runnerId
-      && row.session_observed_at?.getTime() === input.observedAt) return "reported"
-    return "conflict"
+    const [row] = await db.$primary.select({
+      status: RemoteSessionCommandTable.status,
+      claimed_by_runner_id: RemoteSessionCommandTable.claimed_by_runner_id,
+      session_observed_at: RemoteSessionCommandTable.session_observed_at,
+    }).from(RemoteSessionCommandTable).where(scope).limit(1)
+    return classifyUnchangedSessionReport(row, input)
   },
 
   async latestSettled(input) {
@@ -807,6 +815,26 @@ export const databaseRemoteSessionCommandStore: RemoteSessionCommandStore = {
       ),
     )).orderBy(desc(RemoteSessionCommandTable.updated_at), desc(RemoteSessionCommandTable.id)).limit(input.limit)
     return rows.map(mapCommand)
+  },
+
+  async bindParentIfUnbound(input) {
+    const commandId = commandIdOrNull(input.commandId)
+    if (!commandId) return false
+    const orgId = normalizeDenTypeId("organization", input.organizationId)
+    const userId = normalizeDenTypeId("user", input.createdByUserId)
+    const result = await db.update(RemoteSessionCommandTable).set({
+      parent_session_id: input.parentSessionId,
+      parent_workspace_id: input.parentWorkspaceId ?? null,
+      updated_at: new Date(),
+    }).where(and(
+      eq(RemoteSessionCommandTable.id, commandId),
+      eq(RemoteSessionCommandTable.org_id, orgId),
+      eq(RemoteSessionCommandTable.created_by_user_id, userId),
+      isNull(RemoteSessionCommandTable.parent_session_id),
+    ))
+    if (!automationUpdateChangedRows(result)) return false
+    signalRemoteSessionUserUpdate(orgId, userId)
+    return true
   },
 
   async detach(input) {

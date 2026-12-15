@@ -1,6 +1,7 @@
 import type { ReactNode } from "react";
 import { CLAUDE_AGENT_HOST_PROVIDER_ID, CLAUDE_AGENT_PROVIDER_ID, CLAUDE_CODE_NAME, claudeAgentConnected, claudeAgentProblem, type ClaudeAgentSetupState } from "@/app/lib/claude-agent";
-import { Lock, Plus } from "lucide-react";
+import { ChevronRight, Lock, Plus } from "lucide-react";
+import { PersonalProviders } from "./audience-rows";
 import { Button } from "@/components/ui/button";
 import type { DesktopFreePreferences } from "@/app/lib/openwork-server";
 import { t } from "@/i18n";
@@ -14,8 +15,7 @@ import { SettingsNotice } from "../settings-section";
 import { LayoutStack } from "../settings-layout";
 import { SettingsPanel, SettingsPanelDescription, SettingsPanelHeading, SettingsPanelTitle } from "../shell/panel";
 import { getSettingsTabLabel } from "../shell/settings-page";
-import { OLLAMA_PROVIDER_CONFIG } from "../openai-image-extension";
-import { CredentialHealthStatus, LocalProviderStatus, ProviderList, ProviderMeta, ProviderRow, ProviderStatus, ProviderTile } from "./provider-rows";
+import { cleanProviderSlug, CredentialHealthStatus, formatGatewayModelPreview, LocalProviderStatus, ProviderList, ProviderMeta, ProviderRow, ProviderStatus, ProviderTile } from "./provider-rows";
 import type { DeviceProviderShareRow } from "../provider-share/device-provider-share";
 
 export type ConnectedProvider = {
@@ -25,6 +25,8 @@ export type ConnectedProvider = {
 };
 
 export type AiSettingsViewProps = {
+  audience?: boolean;
+  onLocalModels?: () => void;
   claudeAgent?: ClaudeAgentSetupState;
   onOpenClaudeAgent?: () => void | Promise<void>;
   busy: boolean;
@@ -71,7 +73,6 @@ export type AiSettingsViewProps = {
   onOpenDen?: () => void;
   shareRows?: ReadonlyMap<string, DeviceProviderShareRow>;
   onShareProvider?: (provider: { id: string; name: string }) => void;
-  onConfigureOllama?: () => void;
 };
 
 function deviceSourceLabel(source: ConnectedProvider["source"]) {
@@ -86,16 +87,22 @@ export function GatewayConnectRow({ provider, busy, onConnect, onCancel }: {
   onConnect?: (provider: GatewayConnectProvider) => void | Promise<void>;
   onCancel?: () => void;
 }) {
+  const modelCount = provider.models?.length ?? 0;
   return (
     <ProviderRow
       scope="organization"
-      tile={<ProviderTile providerId={provider.providerId} name={provider.name} />}
+      tile={<ProviderTile providerId={provider.sourceProviderId || provider.providerId} name={provider.name} />}
       name={provider.name}
       status={<ProviderStatus tone="attention">Needs your sign-in</ProviderStatus>}
-      meta={<ProviderMeta id={provider.cloudProviderId} parts={["OpenWork Gateway", "Each member signs in"]} />}
+      meta={<ProviderMeta id={cleanProviderSlug(provider.sourceProviderId ?? provider.providerId)} parts={[
+        "AI Gateway",
+        "Each member signs in",
+        formatGatewayModelPreview((provider.models ?? []).map((model) => model.name)),
+      ]} />}
+      aside={modelCount > 0 ? <span className="tabular-nums">{modelCount === 1 ? "1 model" : `${modelCount} models`}</span> : null}
       actions={<>
-        <Button disabled={busy || !onConnect} onClick={() => void onConnect?.(provider)}>{busy ? "Waiting for sign-in…" : `Sign in to ${provider.name}`}</Button>
-        {busy && onCancel ? <Button variant="ghost" onClick={onCancel}>Stop waiting</Button> : null}
+        <Button variant="outline" size="sm" disabled={busy || !onConnect} aria-label={busy ? undefined : `Sign in to ${provider.name}`} onClick={() => void onConnect?.(provider)}>{busy ? "Waiting for sign-in…" : "Sign in"}</Button>
+        {busy && onCancel ? <Button variant="ghost" size="sm" onClick={onCancel}>Stop waiting</Button> : null}
       </>}
     />
   );
@@ -134,7 +141,7 @@ export function AiSettingsView(props: AiSettingsViewProps) {
   const signedIn = props.signedIn ?? Boolean(props.organizationName);
   const managed = (provider: ConnectedProvider) => provider.id !== AUTO_PROVIDER_ID && (isCloudManagedProviderKey(provider.id) || props.cloudProviderIds?.has(provider.id) || props.gatewayProviderIds?.has(provider.id));
   const local = props.connectedProviders.filter((provider) => provider.id !== CLAUDE_AGENT_PROVIDER_ID && !managed(provider) && provider.id !== AUTO_PROVIDER_ID && !isKeylessZenProvider(provider));
-  const organization = props.connectedProviders.filter(managed);
+  const organization = props.connectedProviders.filter(provider => managed(provider) && (!props.audience || provider.id !== "openwork"));
   const disabled = props.onEnableProvider ? props.disabledProviders ?? [] : [];
   const showAuto = props.showOpenWorkModelsDeviceRow !== false && !props.autoSwitchedOff && Boolean(props.autoPreferences || props.connectedProviders.some((provider) => provider.id === AUTO_PROVIDER_ID));
   const autoOff = props.autoPreferences?.enabled === false;
@@ -146,10 +153,6 @@ export function AiSettingsView(props: AiSettingsViewProps) {
   const rowsBusy = props.busy || props.providerAuthBusy || props.disconnectingProviderId !== null;
   const organizationLabel = props.organizationName || "your organization";
   const shareState = (providerId: string) => props.shareRows?.get(providerId)?.state ?? null;
-  const isOllama = (providerId: string) => Boolean(props.onConfigureOllama) && providerId.toLowerCase() === OLLAMA_PROVIDER_CONFIG.providerId;
-  const configureOllamaButton = <Button variant="ghost" data-testid="configure-provider-ollama" onClick={props.onConfigureOllama}>Configure</Button>;
-  const showOllamaSetupRow = Boolean(props.onConfigureOllama) && ready
-    && !local.some((provider) => isOllama(provider.id)) && !disabled.some((provider) => isOllama(provider.id));
   const needsCredentialRecovery = (providerId: string) => providerHealth(providerId) === "rejected"
     && props.localProviderStates?.get(providerId) !== "managed_by_organization"
     && props.localProviderStates?.get(providerId) !== "not_on_engine";
@@ -158,10 +161,10 @@ export function AiSettingsView(props: AiSettingsViewProps) {
     <SettingsPanel>
       <SettingsPanelHeading className="max-w-xl">
         <SettingsPanelTitle>{getSettingsTabLabel("ai")}</SettingsPanelTitle>
-        <SettingsPanelDescription>{aiProvidersDescription({ signedIn, organizationName: props.organizationName, canShare: Boolean(props.shareRows?.size) })}</SettingsPanelDescription>
+        {!props.audience ? <SettingsPanelDescription>{aiProvidersDescription({ signedIn, organizationName: props.organizationName, canShare: Boolean(props.shareRows?.size) })}</SettingsPanelDescription> : null}
       </SettingsPanelHeading>
       <Button className="shrink-0 self-start" disabled={locked || props.busy || props.providerAuthBusy || (!ready && !props.claudeAgent)} onClick={() => void props.onOpenProviderAuth()}>
-        {locked ? <Lock className="size-4" /> : <Plus className="size-4" />}Connect a provider
+        {locked ? <Lock className="size-4" /> : <Plus className="size-4" />}{props.audience ? "Add provider" : "Connect a provider"}
       </Button>
     </SettingsPanel>
 
@@ -169,17 +172,18 @@ export function AiSettingsView(props: AiSettingsViewProps) {
     {error ? <SettingsNotice tone="error" className="flex flex-wrap items-center justify-between gap-3"><div role="alert"><p>{props.claudeAgent ? "Other provider settings could not be loaded." : error}</p>{props.connectedProviders.length ? <p>{t("settings.providers_not_refreshed")}</p> : null}</div><Button variant="outline" disabled={props.busy || loading} aria-busy={loading} onClick={() => void props.onRetryProviders()}>{t("settings.providers_retry")}</Button></SettingsNotice> : null}
 
     <section className="flex flex-col gap-3" aria-labelledby="ai-providers-device">
-      <div className="space-y-1">
+      {props.audience ? <h2 id="ai-providers-device" className="text-base font-medium">Just for me</h2> : <div className="space-y-1">
         <div className="flex items-baseline justify-between gap-3">
           <h2 id="ai-providers-device" className="text-base font-medium text-dls-text">On this device</h2>
           {ready ? <span className="text-xs text-muted-foreground">{deviceCount === 1 ? "1 provider" : `${deviceCount} providers`}</span> : null}
         </div>
         <p className="text-sm text-muted-foreground">{signedIn ? props.shareRows?.size ? "Signed in or pasted by you. A key stays on this device unless you share it, and only you can disconnect it." : "Signed in or pasted by you. Keys never leave this device and only you can disconnect them." : "Works without an account. Keys you paste never leave this device and only you can disconnect them."}</p>
-      </div>
+      </div>}
 
       {loading && !props.connectedProviders.length ? <div role="status" aria-label={t("settings.loading_providers")} className="grid gap-2">{[0, 1].map((key) => <div key={key} className="h-16 animate-pulse rounded-2xl bg-muted" />)}</div> : null}
 
-      {claudeConnected || showAuto || local.length || disabled.length || showOllamaSetupRow ? <ProviderList>
+      {props.audience ? <PersonalProviders settings={props} local={local} rejected={needsCredentialRecovery} />
+        : claudeConnected || showAuto || local.length || disabled.length ? <ProviderList>
         {claudeConnected ? <ProviderRow
           testId="local-provider-claude-agent"
           scope="device"
@@ -214,13 +218,12 @@ export function AiSettingsView(props: AiSettingsViewProps) {
           tile={<ProviderTile providerId={provider.id} name={provider.name} />}
           name={provider.name}
           status={<LocalProviderStatus state={props.localProviderStates?.get(provider.id)} organizationName={props.organizationName} credentialHealth={providerHealth(provider.id)} />}
-          meta={<ProviderMeta id={provider.id} parts={[deviceSourceLabel(provider.source), shareState(provider.id) === "shared" ? `also available from ${organizationLabel}` : props.organizationProviderIds?.has(provider.id) ? `also available from ${organizationLabel}` : null, needsCredentialRecovery(provider.id) && provider.source === "env" ? "Update the environment credential, then restart the workspace." : null]} />}
+          meta={<ProviderMeta id={cleanProviderSlug(provider.id)} parts={[deviceSourceLabel(provider.source), shareState(provider.id) === "shared" ? `also available from ${organizationLabel}` : props.organizationProviderIds?.has(provider.id) ? `also available from ${organizationLabel}` : null, needsCredentialRecovery(provider.id) && provider.source === "env" ? "Update the environment credential, then restart the workspace." : null]} />}
           actions={needsCredentialRecovery(provider.id) && provider.source === "env"
             ? <span className="text-xs text-muted-foreground" title="Update the environment credential, then restart the workspace.">Update environment</span>
             : needsCredentialRecovery(provider.id)
             ? <Button variant="outline" disabled={rowsBusy || !ready || locked || !props.onReplaceProviderKey} onClick={() => void props.onReplaceProviderKey?.(provider.id)}>Replace key</Button>
             : <>
-              {isOllama(provider.id) ? configureOllamaButton : null}
               {shareState(provider.id) === "shareable" && props.onShareProvider ? <Button variant="outline" data-testid={`share-provider-${provider.id}`} aria-label={`Share ${provider.name} with ${organizationLabel}`} title={`Share ${provider.name} with ${organizationLabel}`} disabled={rowsBusy} onClick={() => props.onShareProvider?.({ id: provider.id, name: provider.name })}>Share</Button> : null}
               <Button variant="ghost" disabled={rowsBusy || !ready || !props.canDisconnectProvider(provider)} onClick={() => void props.onDisconnectProvider(provider.id)}>{props.disconnectingProviderId === provider.id ? t("settings.disconnecting") : props.canDisconnectProvider(provider) ? t("settings.disconnect") : t("settings.managed_by_env")}</Button>
             </>}
@@ -232,20 +235,9 @@ export function AiSettingsView(props: AiSettingsViewProps) {
           tile={<ProviderTile providerId={provider.id} name={provider.name} />}
           name={provider.name}
           status={<ProviderStatus tone="neutral">{t("settings.provider_disabled_badge")}</ProviderStatus>}
-          meta={<ProviderMeta id={provider.id} parts={[t("settings.provider_disabled_hint")]} />}
-          actions={isOllama(provider.id)
-            ? configureOllamaButton
-            : <Button variant="ghost" disabled={rowsBusy || (props.enablingProviderId ?? null) !== null} onClick={() => void props.onEnableProvider?.(provider.id)}>{props.enablingProviderId === provider.id ? t("settings.enabling_provider") : t("settings.enable_provider")}</Button>}
+          meta={<ProviderMeta id={cleanProviderSlug(provider.id)} parts={[t("settings.provider_disabled_hint")]} />}
+          actions={<Button variant="ghost" disabled={rowsBusy || (props.enablingProviderId ?? null) !== null} onClick={() => void props.onEnableProvider?.(provider.id)}>{props.enablingProviderId === provider.id ? t("settings.enabling_provider") : t("settings.enable_provider")}</Button>}
         />)}
-        {showOllamaSetupRow ? <ProviderRow
-          testId="local-provider-ollama-setup"
-          scope="device"
-          tile={<ProviderTile providerId={OLLAMA_PROVIDER_CONFIG.providerId} name="Ollama" />}
-          name="Ollama"
-          status={<ProviderStatus tone="neutral">Not set up</ProviderStatus>}
-          meta={<ProviderMeta id={OLLAMA_PROVIDER_CONFIG.providerId} parts={["Run models on this device"]} />}
-          actions={configureOllamaButton}
-        /> : null}
       </ProviderList> : ready ? <p className="text-sm text-muted-foreground">{t("settings.no_providers_connected")}</p> : null}
 
       {props.autoError ? <SettingsNotice tone="error">{props.autoError}</SettingsNotice> : null}
@@ -261,9 +253,13 @@ export function AiSettingsView(props: AiSettingsViewProps) {
         {props.onOpenDen ? <Button variant="ghost" onClick={props.onOpenDen}>Open in Den</Button> : null}
       </div>
       <ProviderList>
-        {organization.map((provider) => <ProviderRow key={provider.id} scope="organization" tile={<ProviderTile providerId={provider.id} name={provider.name} />} name={provider.name} status={<CredentialHealthStatus health={providerHealth(provider.id)} />} meta={<ProviderMeta id={provider.id} parts={["Managed in Den"]} />} actions={providerHealth(provider.id) === "rejected" ? <span className="text-xs text-muted-foreground">Contact your admin</span> : null} />)}
+        {organization.map((provider) => <ProviderRow key={provider.id} scope="organization" tile={<ProviderTile providerId={provider.id} name={provider.name} />} name={provider.name} status={<CredentialHealthStatus health={providerHealth(provider.id)} />} meta={<ProviderMeta id={cleanProviderSlug(provider.id)} parts={["Managed in Den"]} />} actions={providerHealth(provider.id) === "rejected" ? <span className="text-xs text-muted-foreground">Contact your admin</span> : null} />)}
         {props.gatewayConnectProviders?.map((provider) => <GatewayConnectRow key={gatewayConnectProviderKey(provider)} provider={provider} busy={props.connectingGatewayProviderId === gatewayConnectProviderKey(provider)} onConnect={props.onConnectGatewayProvider} onCancel={props.onCancelGatewayConnect} />)}
       </ProviderList>
     </section> : null)}
+    {props.audience ? <div className="flex flex-wrap items-center justify-between gap-2 border-t border-dls-border pt-3">
+      <Button variant="ghost" size="sm" className="-ml-3 text-muted-foreground" onClick={props.onLocalModels}><ChevronRight />Local models</Button>
+      {showAuto && props.onSetAutoEnabled ? <Button variant="ghost" size="sm" disabled={props.autoBusy || (autoOff && !props.autoPreferences?.canEnable)} onClick={() => void props.onSetAutoEnabled?.(autoOff)}>{autoOff ? "Turn on OpenWork Free" : "Turn off OpenWork Free"}</Button> : null}
+    </div> : null}
   </LayoutStack>;
 }

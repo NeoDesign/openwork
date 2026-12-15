@@ -1,4 +1,5 @@
 /** @jsxImportSource react */
+import { agentDisplayName } from "../kernel/capability-draft";
 import {
   useEffect,
   useMemo,
@@ -104,6 +105,7 @@ export type CommandPaletteProps = {
   onCloseSplitSession?: () => void;
   onCreateNewSession: () => void;
   onCreateNewSplitSession?: () => void;
+  newSplitDisabledReason?: string;
   onOpenSettings: (route?: string) => void;
   onOpenExtensions: (section?: string) => void;
   onToggleSidebar?: () => void;
@@ -231,10 +233,12 @@ export function CommandPalette(props: CommandPaletteProps) {
       ? [{
           id: "new-split",
           title: t("session_management.new_split"),
-          detail: "Start an empty session beside this one",
+          detail: props.newSplitDisabledReason ?? "Start an empty session beside this one",
+          disabled: Boolean(props.newSplitDisabledReason),
           meta: "Workbench",
           searchText: "new side chat new split empty session side by side pane",
           action: () => {
+            if (props.newSplitDisabledReason) return;
             props.onClose();
             props.onCreateNewSplitSession?.();
           },
@@ -494,7 +498,7 @@ export function CommandPalette(props: CommandPaletteProps) {
       },
       ...agents.map((agent) => ({
         id: `agent:${agent.name}`,
-        title: agent.name.charAt(0).toUpperCase() + agent.name.slice(1),
+        title: agentDisplayName(agent),
         detail: agent.description,
         meta: props.selectedAgent === agent.name ? t("session.cmd_agent_active") : undefined,
         searchText: `agent ${agent.name} ${agent.description ?? ""}`.toLowerCase(),

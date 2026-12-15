@@ -72,6 +72,7 @@ export type PlusMenuInput = {
   commands: SlashCommandOption[];
   files: string[];
   recentIds: string[];
+  sections?: readonly PlusMenuSection[];
 };
 
 const QUERY_GROUP_LIMIT = 5;
@@ -153,7 +154,7 @@ function sectionCount(input: PlusMenuInput, section: PlusMenuSection): number {
 function browseGroup(input: PlusMenuInput): PlusMenuGroup {
   return {
     id: "browse",
-    items: PLUS_MENU_SECTIONS.map((section) => ({
+    items: (input.sections ?? PLUS_MENU_SECTIONS).map((section) => ({
       kind: "section",
       id: `section:${section}`,
       label: "",
@@ -290,7 +291,7 @@ function sectionModel(input: PlusMenuInput, section: PlusMenuSection, query: str
 
 function pluginModel(input: PlusMenuInput, pluginId: string, query: string): PlusMenuModel {
   const plugin = input.plugins.find((entry) => entry.pluginId === pluginId);
-  const files = plugin?.files ?? [];
+  const files = (plugin?.files ?? []).filter(file => !file.agentId || input.agents.some(agent => agent.name === file.agentId));
   const items = query ? rank(query, files, pluginFileEntry, pluginFileItem).items : files.map((file) => pluginFileItem(file));
   const groups: PlusMenuGroup[] = items.length ? [{ id: "plugin-files", items }] : [];
   return { noMatches: Boolean(query) && items.length === 0, groups: [...groups, { id: "manage", items: [manageItem("plugins")] }] };

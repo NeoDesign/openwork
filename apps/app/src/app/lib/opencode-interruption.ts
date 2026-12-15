@@ -1,7 +1,7 @@
 import type { Client } from "../types";
 import type { Message, Part } from "@opencode-ai/sdk/v2/client";
 import { createClient, createPromptMessageID, isPromptAdmissionUnknown, PromptAdmissionUnknownError, unwrap } from "./opencode";
-import { isOpencodeV2BaseUrl } from "./opencode-v2-adapter";
+import { isOpencodeV2BaseUrl, isOpencodeV2Client, type UndeliveredInput } from "./opencode-v2-adapter";
 import { engineDirectory } from "./session-ownership";
 
 export function createSessionInterruptionClient(baseUrl: string, client: Client, directory?: string, token?: string): Client {
@@ -143,12 +143,26 @@ export function subscribeSessionInterruption(baseUrl: string, sessionID: string,
   return () => { turn.listeners.delete(listener); };
 }
 
+type StoppedQuestions = (
+  sessionID: string,
+  rejected: ReadonlySet<string>,
+  pending: ReadonlySet<string>,
+  snapshotStartedAt: number,
+) => void;
+
 export function interruptSessionTurn(
   baseUrl: string,
   client: Client,
   sessionID: string,
   directory?: string,
-  options: { timeoutMs?: number; admissionUnknown?: boolean; admissionMessageID?: string; onStopped?: () => void } = {},
+  options: {
+    timeoutMs?: number;
+    admissionUnknown?: boolean;
+    admissionMessageID?: string;
+    onStopped?: () => void;
+    onStoppedQuestions?: StoppedQuestions;
+    restoreUndeliveredInput?: (input: UndeliveredInput[]) => void;
+  } = {},
 ): Promise<void> {
   const turn = turnFor(baseUrl, sessionID);
   turn.generation += 1;
@@ -162,9 +176,11 @@ export function interruptSessionTurn(
     controller.signal.addEventListener("abort", () => reject(controller.signal.reason), { once: true });
   });
   const interruption = Promise.race([
-    stopForegroundTree(client, sessionID, directory, pending, controller.signal, options.admissionUnknown === true, options.admissionMessageID),
+    stopForegroundTree(client, sessionID, directory, pending, controller.signal, options.admissionUnknown === true, options.admissionMessageID, options.onStoppedQuestions)
+      .then(() => options.restoreUndeliveredInput ? withdrawUndeliveredInput(client, sessionID, controller.signal) : []),
     deadline,
-  ]).then(() => {
+  ]).then((withdrawn) => {
+    if (withdrawn.length > 0) options.restoreUndeliveredInput?.(withdrawn);
     options.onStopped?.();
     for (const submission of pending) turn.submissions.delete(submission);
     turn.interruption = undefined;
@@ -181,6 +197,18 @@ export function interruptSessionTurn(
   return interruption;
 }
 
+export async function withdrawUndeliveredInput(client: Client, sessionID: string, signal?: AbortSignal): Promise<UndeliveredInput[]> {
+  if (!isOpencodeV2Client(client)) return [];
+  const listed = await client.listUndeliveredInput(sessionID, { signal }).catch(() => undefined);
+  if (!listed?.data) return [];
+  const withdrawn: UndeliveredInput[] = [];
+  for (const item of listed.data) {
+    const cancelled = await client.cancelUndeliveredInput(sessionID, item.id, { signal }).catch(() => undefined);
+    if (cancelled && cancelled.error === undefined) withdrawn.push(item);
+  }
+  return withdrawn;
+}
+
 async function stopForegroundTree(
   client: Client,
   rootID: string,
@@ -189,6 +217,7 @@ async function stopForegroundTree(
   signal: AbortSignal,
   admissionUnknown: boolean,
   admissionMessageID?: string,
+  onStoppedQuestions?: StoppedQuestions,
 ) {
   const options = { signal };
   const childrenInMessages = (sessionID: string, messages: readonly { info: Message; parts: Part[] }[]) => {
@@ -290,14 +319,88 @@ async function stopForegroundTree(
     if ([...targets].every((id) => !statuses[id] || statuses[id].type === "idle")) break;
     await new Promise<void>((resolve) => setTimeout(resolve, 50));
   }
-  await withdrawRequests(client, targets, directory, options);
+  await withdrawRequests(client, targets, directory, options, onStoppedQuestions);
 }
 
-async function withdrawRequests(client: Client, sessions: ReadonlySet<string>, directory: string | undefined, options: { signal: AbortSignal }) {
+async function withdrawRequests(
+  client: Client,
+  sessions: ReadonlySet<string>,
+  directory: string | undefined,
+  options: { signal: AbortSignal },
+  onStoppedQuestions?: StoppedQuestions,
+) {
+  if (isOpencodeV2Client(client)) {
+    const ids = [...sessions];
+    for (let index = 0; index < ids.length; index += 4) {
+      if (options.signal.aborted) return;
+      await Promise.all(ids.slice(index, index + 4).map(sessionID => Promise.allSettled([
+        (async () => {
+          const list = async () => unwrap(await client.listSessionQuestions({ sessionID }, options));
+          let snapshotStartedAt = Date.now();
+          const questions = await list();
+          const rejected = new Set<string>();
+          for (const { id: requestID } of questions) {
+            options.signal.throwIfAborted();
+            const result = await client.rejectSessionQuestion({ sessionID, requestID }, options).catch(() => undefined);
+            if (result?.data === true) rejected.add(requestID);
+          }
+          if (onStoppedQuestions) {
+            options.signal.throwIfAborted();
+            let pending = questions;
+            if (questions.length) {
+              snapshotStartedAt = Date.now();
+              pending = await list();
+            }
+            options.signal.throwIfAborted();
+            onStoppedQuestions(sessionID, rejected, new Set(pending.map(question => question.id)), snapshotStartedAt);
+          }
+        })(),
+        (async () => {
+          const result = await client.v2.session.permission.list({ sessionID }, options);
+          if (result.error && result.response?.status === 404) return;
+          for (const { id: requestID } of unwrap(result).data) {
+            if (options.signal.aborted) return;
+            await client.v2.session.permission.reply({ sessionID, requestID, reply: "reject" }, options).catch(() => {});
+          }
+        })(),
+      ])));
+    }
+    return;
+  }
+
   try {
-    const questions = unwrap(await client.question.list({ directory }, options));
+    const list = async () => unwrap(await client.question.list({ directory }, options));
+    let snapshotStartedAt = Date.now();
+    const questions = (await list()).filter(question => sessions.has(question.sessionID));
+    const rejected = new Map<string, Set<string>>();
     for (const question of questions) {
-      if (sessions.has(question.sessionID)) unwrap(await client.question.reject({ requestID: question.id, directory }, options));
+      try {
+        if (!unwrap(await client.question.reject({ requestID: question.id, directory }, options))) continue;
+        const ids = rejected.get(question.sessionID) ?? new Set<string>();
+        ids.add(question.id);
+        rejected.set(question.sessionID, ids);
+      } catch {
+        break;
+      }
+    }
+    if (onStoppedQuestions) {
+      options.signal.throwIfAborted();
+      let pending = questions;
+      if (questions.length) {
+        snapshotStartedAt = Date.now();
+        pending = await list();
+      }
+      options.signal.throwIfAborted();
+      const pendingBySession = new Map<string, Set<string>>();
+      for (const question of pending) {
+        if (!sessions.has(question.sessionID)) continue;
+        const ids = pendingBySession.get(question.sessionID) ?? new Set<string>();
+        ids.add(question.id);
+        pendingBySession.set(question.sessionID, ids);
+      }
+      for (const sessionID of sessions) {
+        onStoppedQuestions(sessionID, rejected.get(sessionID) ?? new Set(), pendingBySession.get(sessionID) ?? new Set(), snapshotStartedAt);
+      }
     }
   } catch {
   }

@@ -5,10 +5,17 @@ import { PlainTextPlugin } from "@lexical/react/LexicalPlainTextPlugin.js";
 import { ContentEditable } from "@lexical/react/LexicalContentEditable.js";
 import { LexicalErrorBoundary } from "@lexical/react/LexicalErrorBoundary.js";
 import { OnChangePlugin } from "@lexical/react/LexicalOnChangePlugin.js";
-import { HistoryPlugin } from "@lexical/react/LexicalHistoryPlugin.js";
+import { createEmptyHistoryState, HistoryPlugin, type HistoryState } from "@lexical/react/LexicalHistoryPlugin.js";
 import { useLexicalComposerContext } from "@lexical/react/LexicalComposerContext.js";
 import {
+  $addUpdateTag,
   $applyNodeReplacement,
+  CAN_REDO_COMMAND,
+  CAN_UNDO_COMMAND,
+  HISTORIC_TAG,
+  HISTORY_PUSH_TAG,
+  UNDO_COMMAND,
+  type EditorState,
   $createRangeSelection,
   $createParagraphNode,
   $createTextNode,
@@ -17,6 +24,7 @@ import {
   $getRoot,
   $getSelection,
   $nodesOfType,
+  $parseSerializedNode,
   $setSelection,
   $isElementNode,
   $isRangeSelection,
@@ -46,18 +54,24 @@ import {
   createChipIconDom,
   fileMentionBadge,
   pastedTextBadge,
+  personalAgentBadge,
   renderAttachmentFileChipDom,
   renderComposerBadgeDom,
   sessionReferenceBadge,
   type ComposerBadge,
 } from "./composer-chips";
 import {
+  encodePersonalAgentToken,
+  type PersonalAgentTokenValue,
+} from "./personal-agent-token";
+import {
   encodeSessionReferenceToken,
   type SessionReferenceTokenValue,
 } from "./session-reference-token";
 import { isComputerTarget } from "./computer-mentions";
-import { shouldCollapsePastedText, splitPastedText } from "./pasted-text";
+import { shouldCollapsePastedText, splitPastedText, type PastedTextChip, type PasteTextOptions } from "./pasted-text";
 import { insertPastedText } from "./pasted-text-insertion";
+import { isHtmlTextPaste, isOfficeTextPaste, isPasteInsideCode, restoreHtmlPasteLinks } from "./html-paste-links";
 import { lineBoundaryMoveForKey } from "./line-boundary-keys";
 import { inlineMentionAtCaret, isSingleWordMentionQuery, type MentionTrigger } from "./mention-suggestions";
 import { slashTriggerAtCaret, type SlashTrigger } from "./slash-command";
@@ -79,6 +93,8 @@ type EditorProps = {
   pastedText?: PastedTextToken[];
   attachments?: ComposerAttachmentToken[];
   submitDisabled: boolean;
+  readOnly?: boolean;
+  ariaLabel?: string;
   placeholder: string;
   placeholderShortcut?: string;
   onChange: (value: string) => void;
@@ -92,18 +108,22 @@ type EditorProps = {
   onExpandAttachment?: (id: string) => void;
   onRemoveAttachment?: (id: string) => void;
   onPaste?: React.ClipboardEventHandler<HTMLDivElement>;
-  onPasteText?: (text: string, draftOffset?: number) => void;
+  pasteLinks?: boolean;
+  onPasteText?: (text: string, draftOffset?: number, restoredLinkCount?: number, options?: PasteTextOptions) => void | PastedTextChip;
   onDrop?: React.DragEventHandler<HTMLDivElement>;
   onDragOver?: React.DragEventHandler<HTMLDivElement>;
   onDragLeave?: React.DragEventHandler<HTMLDivElement>;
 };
 
 export type LexicalPromptEditorHandle = {
+  focus: () => void;
   replaceSlashAtSelection: (trigger: SlashTrigger, choice: { kind: "command"; name: string } | { kind: "skill"; name: string; token?: string }) => boolean;
   insertSkillAtSelection: (skillName: string, skillToken?: string) => void;
   insertMentionAtSelection: (kind: ComposerMentionKind, value: string, inline?: boolean) => string | null;
   insertConnectorAtSelection: (connectorName: string) => void;
   insertSessionReferenceAtSelection: (reference: SessionReferenceTokenValue, inline?: boolean) => string | null;
+  insertPersonalAgentAtSelection: (agent: PersonalAgentTokenValue, inline?: boolean) => string | null;
+  replaceInlineMentionWithText: (replacement: string) => string | null;
   insertFileMentionAtSelection: (path: string) => string;
   draftOffsetAtSelection: () => number | null;
   draftSelectionRange: () => { start: number; end: number } | null;
@@ -533,6 +553,87 @@ function $createComposerSessionReferenceNode(reference: SessionReferenceTokenVal
   return $applyNodeReplacement(new ComposerSessionReferenceNode(reference));
 }
 
+type SerializedComposerPersonalAgentNode = Spread<
+  {
+    agentId: string;
+    agentName: string;
+    type: "composer-personal-agent";
+    version: 1;
+  },
+  SerializedTextNode
+>;
+
+class ComposerPersonalAgentNode extends TextNode {
+  __agent: PersonalAgentTokenValue;
+
+  static override getType() {
+    return "composer-personal-agent";
+  }
+
+  static override clone(node: ComposerPersonalAgentNode) {
+    return new ComposerPersonalAgentNode(node.__agent, node.__key);
+  }
+
+  static override importJSON(serializedNode: SerializedComposerPersonalAgentNode) {
+    return $createComposerPersonalAgentNode({
+      agentId: serializedNode.agentId,
+      name: serializedNode.agentName,
+    });
+  }
+
+  constructor(agent: PersonalAgentTokenValue = { agentId: "", name: "" }, key?: NodeKey) {
+    super(encodePersonalAgentToken(agent) ?? "", key);
+    this.__agent = agent;
+  }
+
+  override exportJSON(): SerializedComposerPersonalAgentNode {
+    return {
+      ...super.exportJSON(),
+      agentId: this.__agent.agentId,
+      agentName: this.__agent.name,
+      type: "composer-personal-agent",
+      version: 1,
+    };
+  }
+
+  override createDOM(_config: EditorConfig) {
+    const dom = document.createElement("span");
+    renderComposerBadgeDom(dom, personalAgentBadge(this.__agent.name));
+    dom.contentEditable = "false";
+    dom.setAttribute("spellcheck", "false");
+    return dom;
+  }
+
+  override updateDOM(prevNode: ComposerPersonalAgentNode, dom: HTMLElement) {
+    const prev = prevNode.__agent;
+    const next = this.__agent;
+    if (prev.agentId !== next.agentId || prev.name !== next.name) {
+      renderComposerBadgeDom(dom, personalAgentBadge(next.name));
+    }
+    return false;
+  }
+
+  override canInsertTextBefore(): false {
+    return false;
+  }
+
+  override canInsertTextAfter(): false {
+    return false;
+  }
+
+  override isTextEntity(): true {
+    return true;
+  }
+
+  override isToken(): true {
+    return true;
+  }
+}
+
+function $createComposerPersonalAgentNode(agent: PersonalAgentTokenValue) {
+  return $applyNodeReplacement(new ComposerPersonalAgentNode(agent));
+}
+
 function renderPastedTextChipDom(dom: HTMLElement, label: string, lines: number) {
   const expand = document.createElement("button");
   expand.type = "button";
@@ -541,7 +642,8 @@ function renderPastedTextChipDom(dom: HTMLElement, label: string, lines: number)
   expand.setAttribute("aria-label", "Expand pasted text in composer");
   expand.dataset.pastedExpandLabel = label;
   expand.append(createChipIconDom("chevron", "size-3"));
-  renderComposerBadgeDom(dom, pastedTextBadge(lines), expand);
+  const links = Number(/ · (\d+) links$/.exec(label)?.[1] ?? 0);
+  renderComposerBadgeDom(dom, pastedTextBadge(lines, links), expand);
   dom.title = `Pasted text · ${label}`;
 }
 
@@ -856,6 +958,7 @@ type ComposerInlineTokenNode =
   | ComposerSkillNode
   | ComposerConnectorNode
   | ComposerSessionReferenceNode
+  | ComposerPersonalAgentNode
   | ComposerPastedTextNode
   | ComposerAttachmentNode;
 
@@ -865,6 +968,7 @@ function isComposerInlineTokenNode(node: unknown): node is ComposerInlineTokenNo
     || node instanceof ComposerSkillNode
     || node instanceof ComposerConnectorNode
     || node instanceof ComposerSessionReferenceNode
+    || node instanceof ComposerPersonalAgentNode
     || node instanceof ComposerPastedTextNode
     || node instanceof ComposerAttachmentNode;
 }
@@ -942,6 +1046,10 @@ function setPrompt(
     }
     if (pill?.kind === "session") {
       paragraph.append($createComposerSessionReferenceNode(pill));
+      continue;
+    }
+    if (pill?.kind === "personal-agent") {
+      paragraph.append($createComposerPersonalAgentNode(pill));
       continue;
     }
     if (pill?.kind === "connect-skill") {
@@ -1053,6 +1161,18 @@ function insertSessionReferenceAtSelection(reference: SessionReferenceTokenValue
   const end = match.end + (match.node.getTextContent()[match.end] === " " ? 1 : 0);
   const selection = match.node.select(match.start, end);
   const chip = $createComposerSessionReferenceNode(reference);
+  const space = $createTextNode(" ");
+  selection.insertNodes([chip, space]);
+  space.selectEnd();
+  return true;
+}
+
+function insertPersonalAgentAtSelection(agent: PersonalAgentTokenValue, inline: boolean) {
+  const match = inline ? inlineMentionAtSelection() : mentionAtSelection();
+  if (!match || !encodePersonalAgentToken(agent)) return false;
+  const end = match.end + (match.node.getTextContent()[match.end] === " " ? 1 : 0);
+  const selection = match.node.select(match.start, end);
+  const chip = $createComposerPersonalAgentNode(agent);
   const space = $createTextNode(" ");
   selection.insertNodes([chip, space]);
   space.selectEnd();
@@ -1204,7 +1324,7 @@ function SyncPlugin(props: {
   return null;
 }
 
-function SubmitPlugin(props: { onSubmit: (options: { queue: boolean }) => void | Promise<void>; disabled: boolean }) {
+function SubmitPlugin(props: { onSubmit: (options: { queue: boolean }) => void | Promise<void>; disabled: boolean; readOnly?: boolean }) {
   const [editor] = useLexicalComposerContext();
   const onSubmitRef = useRef(props.onSubmit);
 
@@ -1213,10 +1333,11 @@ function SubmitPlugin(props: { onSubmit: (options: { queue: boolean }) => void |
   }, [props.onSubmit]);
 
   useEffect(() => {
+    if (props.readOnly !== undefined) editor.setEditable(!props.readOnly);
     return editor.registerCommand(
       KEY_ENTER_COMMAND,
       (event: KeyboardEvent | null) => {
-        if (props.disabled) return false;
+        if (props.disabled || props.readOnly) return false;
         if (event?.isComposing === true || event?.keyCode === 229) return false;
         if (event?.shiftKey) return false;
         const selection = $getSelection();
@@ -1227,7 +1348,7 @@ function SubmitPlugin(props: { onSubmit: (options: { queue: boolean }) => void |
       },
       COMMAND_PRIORITY_HIGH,
     );
-  }, [editor, props.disabled]);
+  }, [editor, props.disabled, props.readOnly]);
 
   return null;
 }
@@ -1272,29 +1393,141 @@ function pastedTextWouldOverflowEditor(text: string, editorElement: HTMLElement 
   }
 }
 
-function PasteChipPlugin(props: { onPasteText?: (text: string, draftOffset?: number) => void }) {
+const PASTE_LINKS_TAG = "composer-paste-links";
+const PASTE_LINKS_UNDO_TAG = "composer-paste-links-undo";
+
+type RestoredPaste = {
+  before: EditorState;
+  rich: EditorState | null;
+  plainText: string;
+  offset: number;
+  endOffset: number;
+  folded: boolean;
+};
+
+function PasteChipPlugin(props: Pick<EditorProps, "onPasteText" | "pasteLinks"> & { history: HistoryState }) {
   const [editor] = useLexicalComposerContext();
-  const onPasteTextRef = useRef(props.onPasteText);
+  const propsRef = useRef(props);
+  propsRef.current = props;
+  const plainPaste = useRef(false);
+  const restoredPaste = useRef<RestoredPaste | null>(null);
+
+  const insertRestoredPaste = useCallback((text: string, folded: boolean, offset: number | null, links?: number) => {
+    if (!folded) return insertPastedText(text);
+    const part = propsRef.current.onPasteText?.(text, offset ?? undefined, links, { editorOwnsDraft: true });
+    const selection = $getSelection();
+    if (!part || !$isRangeSelection(selection)) return false;
+    selection.insertNodes([$createComposerPastedTextNode(part.label, part.lines)]);
+    return true;
+  }, []);
 
   useEffect(() => {
-    onPasteTextRef.current = props.onPasteText;
-  }, [props.onPasteText]);
+    plainPaste.current = false;
+    if (!props.pasteLinks) {
+      restoredPaste.current = null;
+      return;
+    }
+    const unregisterUpdate = editor.registerUpdateListener(({ editorState, tags, dirtyElements, dirtyLeaves }) => {
+      if (tags.has(PASTE_LINKS_UNDO_TAG)) {
+        props.history.current = { editor, editorState };
+        editor.dispatchCommand(CAN_UNDO_COMMAND, props.history.undoStack.length > 0);
+        editor.dispatchCommand(CAN_REDO_COMMAND, true);
+      } else if (tags.has(PASTE_LINKS_TAG)) {
+        if (restoredPaste.current) restoredPaste.current.rich = editorState;
+      } else if (dirtyElements.size || dirtyLeaves.size) {
+        restoredPaste.current = null;
+      }
+    });
+    const unregisterUndo = editor.registerCommand(UNDO_COMMAND, () => {
+      const paste = restoredPaste.current;
+      restoredPaste.current = null;
+      if (!paste?.rich) return false;
+      props.history.redoStack.push({ editor, editorState: paste.rich });
+      const root = $getRoot();
+      root.clear();
+      root.append(...paste.before.toJSON().root.children.map((node) => $parseSerializedNode(node)));
+      $selectDraftOffset(paste.endOffset);
+      const end = $getSelection();
+      const range = $isRangeSelection(end) ? end.clone() : null;
+      $selectDraftOffset(paste.offset);
+      const selection = $getSelection();
+      if ($isRangeSelection(selection) && range) {
+        selection.focus.set(range.focus.key, range.focus.offset, range.focus.type);
+      }
+      insertRestoredPaste(paste.plainText, paste.folded, paste.offset);
+      $addUpdateTag(HISTORIC_TAG);
+      $addUpdateTag(PASTE_LINKS_UNDO_TAG);
+      return true;
+    }, COMMAND_PRIORITY_HIGH);
+    const keydown = (event: KeyboardEvent) => {
+      plainPaste.current = (event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === "v";
+    };
+    const clear = () => { plainPaste.current = false; };
+    const unregisterRoot = editor.registerRootListener((root, previous) => {
+      previous?.removeEventListener("keydown", keydown, true);
+      previous?.removeEventListener("keyup", clear, true);
+      previous?.removeEventListener("blur", clear, true);
+      root?.addEventListener("keydown", keydown, true);
+      root?.addEventListener("keyup", clear, true);
+      root?.addEventListener("blur", clear, true);
+    });
+    return () => {
+      unregisterUpdate();
+      unregisterUndo();
+      unregisterRoot();
+      const root = editor.getRootElement();
+      root?.removeEventListener("keydown", keydown, true);
+      root?.removeEventListener("keyup", clear, true);
+      root?.removeEventListener("blur", clear, true);
+      restoredPaste.current = null;
+    };
+  }, [editor, insertRestoredPaste, props.history, props.pasteLinks]);
 
   useEffect(() => {
     return editor.registerCommand(
       PASTE_COMMAND,
       (event: ClipboardEvent) => {
         if (event.defaultPrevented) return false;
-        const files = event.clipboardData?.files;
-        if (files && files.length > 0) return false;
-        if (event.clipboardData?.getData("text/uri-list").trim()) return false;
-        const text = event.clipboardData?.getData("text/plain") ?? "";
-        if (!text.trim()) return false;
-        const wouldOverflowComposer = pastedTextWouldOverflowEditor(text, editor.getRootElement());
-        if (shouldCollapsePastedText(text, wouldOverflowComposer)) {
-          if (!onPasteTextRef.current) return false;
+        const clipboard = event.clipboardData;
+        const enabled = propsRef.current.pasteLinks === true;
+        const forcePlain = plainPaste.current;
+        plainPaste.current = false;
+        const officeText = enabled && clipboard && isOfficeTextPaste(clipboard);
+        const files = clipboard?.files;
+        if (files && files.length > 0 && !officeText) return false;
+        if (clipboard?.getData("text/uri-list").trim() && !officeText && !(enabled && isHtmlTextPaste(clipboard))) return false;
+        const plainText = clipboard?.getData("text/plain") ?? "";
+        if (!plainText.trim()) return false;
+        const offset = $draftOffsetAtSelection();
+        const selection = $getSelection();
+        const beforeSelection = $isRangeSelection(selection) ? selection.clone() : null;
+        const endOffset = $draftOffsetAtSelection("end");
+        const draft = enabled ? serializePromptFromRoot() : "";
+        const inCode = enabled && ((offset !== null && isPasteInsideCode(draft, offset)) ||
+          (endOffset !== null && isPasteInsideCode(draft, endOffset)));
+        const { text, restoredLinkCount } = enabled && !forcePlain && !inCode
+          ? restoreHtmlPasteLinks({ plainText, html: clipboard?.getData("text/html") ?? "" })
+          : { text: plainText, restoredLinkCount: 0 };
+        const measurementText = restoredLinkCount ? plainText : text;
+        const wouldOverflowComposer = pastedTextWouldOverflowEditor(measurementText, editor.getRootElement());
+        const folded = shouldCollapsePastedText(measurementText, wouldOverflowComposer);
+        if (restoredLinkCount && beforeSelection && offset !== null && endOffset !== null) {
+          const before = editor.getEditorState().clone(beforeSelection);
           event.preventDefault();
-          onPasteTextRef.current(text, $draftOffsetAtSelection() ?? undefined);
+          const inserted = insertRestoredPaste(text, folded, offset, restoredLinkCount);
+          if (inserted) {
+            propsRef.current.history.current = { editor, editorState: before };
+            $addUpdateTag(HISTORY_PUSH_TAG);
+            $addUpdateTag(PASTE_LINKS_TAG);
+            restoredPaste.current = { before, rich: null, plainText, offset, endOffset, folded };
+          }
+          return inserted;
+        }
+        if (folded) {
+          const onPasteText = propsRef.current.onPasteText;
+          if (!onPasteText) return false;
+          event.preventDefault();
+          onPasteText(text, offset ?? undefined);
           return true;
         }
         event.preventDefault();
@@ -1302,7 +1535,7 @@ function PasteChipPlugin(props: { onPasteText?: (text: string, draftOffset?: num
       },
       COMMAND_PRIORITY_CRITICAL,
     );
-  }, [editor]);
+  }, [editor, insertRestoredPaste]);
 
   return null;
 }
@@ -1574,6 +1807,9 @@ function ImperativeHandlePlugin(props: { editorRef: ForwardedRef<LexicalPromptEd
   const [editor] = useLexicalComposerContext();
 
   useImperativeHandle(props.editorRef, () => ({
+    focus() {
+      editor.getRootElement()?.focus();
+    },
     replaceSlashAtSelection(trigger, choice) {
       let replaced = false;
       editor.update(() => {
@@ -1611,6 +1847,27 @@ function ImperativeHandlePlugin(props: { editorRef: ForwardedRef<LexicalPromptEd
       editor.update(() => {
         if (insertSessionReferenceAtSelection(reference, inline)) draft = serializePromptFromRoot();
       }, { discrete: true });
+      return draft;
+    },
+    insertPersonalAgentAtSelection(agent, inline = false) {
+      let draft: string | null = null;
+      editor.update(() => {
+        if (insertPersonalAgentAtSelection(agent, inline)) draft = serializePromptFromRoot();
+      }, { discrete: true });
+      return draft;
+    },
+    replaceInlineMentionWithText(replacement: string) {
+      let draft: string | null = null;
+      editor.update(() => {
+        const match = inlineMentionAtSelection();
+        if (!match) return;
+        const nextChar = match.node.getTextContent()[match.end];
+        const inserted = nextChar === " " ? replacement : `${replacement} `;
+        const selection = match.node.select(match.start, match.end);
+        selection.insertText(inserted);
+        draft = serializePromptFromRoot();
+      }, { discrete: true });
+      editor.focus();
       return draft;
     },
     insertFileMentionAtSelection(path: string) {
@@ -1727,6 +1984,7 @@ function SessionReferenceChipPlugin(props: { onOpenSessionReference?: (reference
 }
 
 export const LexicalPromptEditor = forwardRef<LexicalPromptEditorHandle, EditorProps>(function LexicalPromptEditor(props, ref) {
+  const history = useMemo(createEmptyHistoryState, []);
   const valueRef = useRef(props.value);
   const onChangeRef = useRef(props.onChange);
   const onInlineMentionChangeRef = useRef(props.onInlineMentionChange);
@@ -1753,7 +2011,7 @@ export const LexicalPromptEditor = forwardRef<LexicalPromptEditorHandle, EditorP
         throw error;
       },
       editable: true,
-      nodes: [ComposerMentionNode, ComposerSlashCommandNode, ComposerSkillNode, ComposerConnectorNode, ComposerSessionReferenceNode, ComposerPastedTextNode, ComposerAttachmentNode],
+      nodes: [ComposerMentionNode, ComposerSlashCommandNode, ComposerSkillNode, ComposerConnectorNode, ComposerSessionReferenceNode, ComposerPersonalAgentNode, ComposerPastedTextNode, ComposerAttachmentNode],
       editorState: () => {
         setPrompt(props.value, props.mentions, props.pastedText, props.attachments);
       },
@@ -1786,6 +2044,7 @@ export const LexicalPromptEditor = forwardRef<LexicalPromptEditorHandle, EditorP
               data-composer-editor=""
               className="min-h-6 max-h-[min(160px,30dvh)] lg:min-h-[60px] lg:max-h-[280px] w-full resize-none overflow-y-auto bg-transparent text-base leading-6 text-dls-text outline-none placeholder:text-dls-secondary lg:text-[13px] lg:leading-[1.55] [&_p]:min-h-[1.5rem] [&_p]:m-0"
               aria-placeholder={props.placeholder}
+              aria-label={props.ariaLabel}
               placeholder={<span />}
               onPaste={props.onPaste}
               onDrop={props.onDrop}
@@ -1806,15 +2065,15 @@ export const LexicalPromptEditor = forwardRef<LexicalPromptEditorHandle, EditorP
           ErrorBoundary={LexicalErrorBoundary}
         />
         <OnChangePlugin onChange={syncPromptFromEditorState} />
-        <HistoryPlugin />
+        <HistoryPlugin externalHistoryState={history} />
         <SyncPlugin
           value={props.value}
           mentions={props.mentions}
           pastedText={props.pastedText}
           attachments={props.attachments}
         />
-        <SubmitPlugin onSubmit={props.onSubmit} disabled={props.submitDisabled} />
-        <PasteChipPlugin onPasteText={props.onPasteText} />
+        <SubmitPlugin onSubmit={props.onSubmit} disabled={props.submitDisabled} readOnly={props.readOnly} />
+        <PasteChipPlugin onPasteText={props.onPasteText} pasteLinks={props.pasteLinks} history={history} />
         <PastedTextExpandPlugin pastedText={props.pastedText} onExpandPastedText={props.onExpandPastedText} />
         <AttachmentChipPlugin onRemoveAttachment={props.onRemoveAttachment} onExpandAttachment={props.onExpandAttachment} />
         <SessionReferenceChipPlugin onOpenSessionReference={props.onOpenSessionReference} />

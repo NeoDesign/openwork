@@ -30,6 +30,7 @@ export type CapabilityMatch = {
   annotations?: CapabilityToolAnnotations
   scriptPath?: string
   kind?: string
+  hint?: string
   mcpApp?: { resourceUri: string }
 }
 
@@ -156,7 +157,7 @@ function scoreOperation(operation: McpToolOperation, queryTokens: string[], exac
 }
 
 export function searchCapabilities(
-  catalog: McpToolOperation[],
+  catalog: readonly McpToolOperation[],
   query: string,
   limit = 5,
 ): CapabilityMatch[] {

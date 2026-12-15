@@ -88,6 +88,7 @@ export type DesktopFreeHost = Partial<DesktopFreeSigner> & {
 };
 
 export interface ServerConfig {
+  desktopWorkspaceMcpApps?: boolean;
   host: string;
   port: number;
   token: string;
@@ -114,6 +115,7 @@ export interface ServerConfig {
   resumeInterruptedTasks?: boolean;
   anonymousInference?: { desktop: DesktopFreeHost };
   trustedDenOrigin?: string;
+  onDesktopUpdateModeAnswered?: () => Promise<void>;
   engineSystemProxyEnv?: () => Promise<Record<string, string>>;
   freshInstallEngine?: "v2";
   engineAutoUpgrade?: boolean;

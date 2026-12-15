@@ -1,3 +1,4 @@
+import { MICROSOFT_GRAPH_RESOURCE_PREFIX, microsoftGraphResources } from "../../routes/org/microsoft-graph-resources.js"
 import type { AuditRouteAttribution, AuditRouteClass, AuditRouteDeclaration, AuditRouteMethod } from "./types.js"
 
 type Resource = AuditRouteDeclaration["resource"]
@@ -26,6 +27,7 @@ const GW = "/v1/capabilities/google-workspace"
 const MS = "/v1/capabilities/microsoft-365"
 const GWK = "capability.google_workspace"
 const MSK = "capability.microsoft_365"
+const SLACK_CAPABILITY = "capability.slack"
 const GOOGLE = "Google Workspace API (member's delegated account)"
 const GRAPH = "Microsoft Graph (member's delegated account)"
 const CAP = "Acts on the caller's own external account; conditional OAuth token refresh persists refreshed tokens; agents reach it via internal re-entry (origin mcp)."
@@ -108,6 +110,11 @@ export const integrationsAuditRoutes: readonly AuditRouteDeclaration[] = [
   access("GET", `${GW}/chat-spaces/:spaceId/messages`, "capability.google_chat.message.list", GWK, res("google_chat_space", "spaceId"), CAP_CONTENT),
   external("POST", `${GW}/chat-spaces/:spaceId/messages`, "capability.google_chat.message.send", GWK, res("google_chat_space", "spaceId"), GOOGLE, `${CAP} Posts a Google Chat message.`),
 
+  ...microsoftGraphResources.map(({ route, audit }) => {
+    const path = `${MICROSOFT_GRAPH_RESOURCE_PREFIX}${route}`
+    const resource = res(audit.resource, audit.idParam)
+    return audit.carriesContent ? access("GET", path, audit.action, MSK, resource, CAP_CONTENT) : read(path, audit.action, MSK, resource, CAP)
+  }),
   access("GET", `${MS}/mail-messages`, "capability.outlook_mail.message.search", MSK, res("outlook_message"), CAP_CONTENT),
   access("GET", `${MS}/mail-message/:messageId`, "capability.outlook_mail.message.read", MSK, res("outlook_message", "messageId"), CAP_CONTENT),
   external("PATCH", `${MS}/mail-message/:messageId`, "capability.outlook_mail.message.update", MSK, res("outlook_message", "messageId"), GRAPH, CAP),
@@ -117,8 +124,11 @@ export const integrationsAuditRoutes: readonly AuditRouteDeclaration[] = [
   access("GET", `${MS}/mail-attachment/:messageId/:attachmentId`, "capability.outlook_mail.attachment.download", MSK, res("outlook_attachment", "attachmentId"), `${CAP} Response carries attachment bytes.`),
   external("POST", "/v1/direct-uploads/microsoft-365/mail-drafts", "capability.outlook_mail.draft.attachments.create", MSK, res("outlook_message"), GRAPH, "cloudTransportRoute (MCP OAuth token, org from token); creates a draft or reply draft with attachments, never sends. Conditional token refresh write."),
   external("POST", `${MS}/mail-drafts`, "capability.outlook_mail.draft.create", MSK, res("outlook_message"), GRAPH, CAP),
+  external("PATCH", `${MS}/mail-drafts/:messageId`, "capability.outlook_mail.draft.update", MSK, res("outlook_message", "messageId"), GRAPH, `${CAP} Updates an unsent draft; refuses non-draft messages.`),
   external("POST", `${MS}/mail-drafts/:messageId/send`, "capability.outlook_mail.draft.send", MSK, res("outlook_message", "messageId"), GRAPH, `${CAP} Sends email.`),
   access("GET", `${MS}/calendar-events`, "capability.outlook_calendar.event.list", MSK, res("outlook_calendar_event"), CAP_CONTENT),
+  access("POST", `${MS}/calendar-availability`, "capability.outlook_calendar.availability.read", MSK, res("outlook_calendar_event"), `${CAP} Free/busy status windows only; private event subjects are omitted.`),
+  access("GET", `${MS}/calendar-events/:eventId/transcript`, "capability.teams.meeting_transcript.read", MSK, res("outlook_calendar_event", "eventId"), `${CAP_CONTENT} Transcript text is never audit evidence.`),
   external("POST", `${MS}/calendar-events`, "capability.outlook_calendar.event.create", MSK, res("outlook_calendar_event"), GRAPH, `${CAP} May send invitations to attendees.`),
   external("PATCH", `${MS}/calendar-events/:eventId`, "capability.outlook_calendar.event.update", MSK, res("outlook_calendar_event", "eventId"), GRAPH, `${CAP} May notify attendees; response echoes event.`),
   external("DELETE", `${MS}/calendar-events/:eventId`, "capability.outlook_calendar.event.delete", MSK, res("outlook_calendar_event", "eventId"), GRAPH, CAP),
@@ -132,6 +142,9 @@ export const integrationsAuditRoutes: readonly AuditRouteDeclaration[] = [
   access("GET", `${MS}/drive-item-by-link`, "capability.onedrive.link.resolve", MSK, res("onedrive_item"), `${CAP} Metadata only.`),
   access("GET", `${MS}/sites`, "capability.sharepoint.site.search", MSK, res("sharepoint_site"), `${CAP} Response lists site names and links.`),
   access("GET", `${MS}/sites/:siteId/drives`, "capability.sharepoint.library.list", MSK, res("sharepoint_site", "siteId"), `${CAP} Response lists library names and links.`),
+  access("GET", `${MS}/sites/:siteId/pages`, "capability.sharepoint.page.list", MSK, res("sharepoint_site", "siteId"), `${CAP} Response lists modern page titles and links.`),
+  access("GET", `${MS}/sites/:siteId/pages/:pageId`, "capability.sharepoint.page.read", MSK, res("sharepoint_page", "pageId"), CAP_CONTENT),
+  access("GET", `${MS}/site-page-by-link`, "capability.sharepoint.page.resolve", MSK, res("sharepoint_page"), CAP_CONTENT),
   access("POST", `${MS}/drive-download-links`, "capability.onedrive.download_link.create", MSK, res("onedrive_item"), `${CAP} Returns a five-minute signed link to one file; the link is not audit evidence.`),
   handlerRoute("tenant_access", "GET", "/v1/direct-downloads/microsoft-365/drive-link", "capability.onedrive.download_link.use", MSK, res("onedrive_item"), { notes: "Signed five-minute link bound to one member, connection, drive item and format; attributed to that member after verification, with organization access rechecked. Bytes are not audit evidence." }),
   external("POST", `${MS}/drive-upload-sessions`, "capability.onedrive.upload.prepare", MSK, res("onedrive_item"), GRAPH, `${CAP} Returns a secret upload-session URL; no file bytes or session URL are captured in audit evidence.`),
@@ -140,9 +153,23 @@ export const integrationsAuditRoutes: readonly AuditRouteDeclaration[] = [
   external("POST", "/v1/direct-uploads/microsoft-365/drive-upload-sessions", "capability.onedrive.host_upload.prepare", MSK, res("onedrive_item"), GRAPH, "cloudTransportRoute; prepares a selected-account upload session and returns it sealed, so Microsoft's session URL stays in Den and is not audit evidence."),
   external("PUT", "/v1/direct-uploads/microsoft-365/drive-upload-sessions/content", "capability.onedrive.host_upload.part", MSK, res("onedrive_item"), "Microsoft OneDrive / SharePoint upload session", "cloudTransportRoute; forwards one part of the member's file to the sealed session of the same member, without credentials. Bytes are not stored or audit evidence."),
   read("/v1/direct-uploads/microsoft-365/drive-upload-sessions/content", "capability.onedrive.host_upload.status", MSK, res("onedrive_item"), "cloudTransportRoute; asks the member's sealed Microsoft upload session how much arrived. No content."),
+  access("GET", `${MS}/teams-messages/search`, "capability.teams.message.search", MSK, res("teams_message"), CAP_CONTENT),
+  access("GET", `${MS}/teams-chats/:chatId/messages/:messageId`, "capability.teams.chat_message.read", MSK, res("teams_chat", "chatId"), CAP_CONTENT),
+  access("GET", `${MS}/teams/:teamId/channels/:channelId/messages/:messageId`, "capability.teams.channel_message.read", MSK, res("teams_channel", "channelId"), CAP_CONTENT),
+  access("GET", `${MS}/teams/:teamId/channels/:channelId/messages/:messageId/replies/:replyId`, "capability.teams.channel_reply.read", MSK, res("teams_channel", "channelId"), CAP_CONTENT),
+  external("POST", `${MS}/teams-chats/:chatId/rich-messages`, "capability.teams.chat_message.send_rich", MSK, res("teams_chat", "chatId"), GRAPH, `${CAP} Posts a formatted Teams message.`),
+  external("POST", `${MS}/teams/:teamId/channels/:channelId/rich-messages`, "capability.teams.channel_message.send_rich", MSK, res("teams_channel", "channelId"), GRAPH, `${CAP} Posts a formatted Teams channel message.`),
+  external("POST", `${MS}/teams/:teamId/channels/:channelId/messages/:messageId/rich-replies`, "capability.teams.channel_reply.send_rich", MSK, res("teams_channel", "channelId"), GRAPH, `${CAP} Replies with formatting in a Teams channel thread.`),
   access("GET", `${MS}/teams-chats`, "capability.teams.chat.list", MSK, res("teams_chat"), `${CAP} Response lists chat names and participants.`),
+  access("GET", `${MS}/teams-chats/:chatId/members`, "capability.teams.chat_member.list", MSK, res("teams_chat", "chatId"), `${CAP} Response lists chat members and roles.`),
   access("GET", `${MS}/teams-chats/:chatId/messages`, "capability.teams.chat_message.list", MSK, res("teams_chat", "chatId"), CAP_CONTENT),
   external("POST", `${MS}/teams-chats/:chatId/messages`, "capability.teams.chat_message.send", MSK, res("teams_chat", "chatId"), GRAPH, `${CAP} Posts a Teams message.`),
+  access("GET", `${MS}/teams/:teamId/channels/:channelId/messages`, "capability.teams.channel_message.list", MSK, res("teams_channel", "channelId"), CAP_CONTENT),
+  access("GET", `${MS}/teams/:teamId/channels/:channelId/messages/:messageId/replies`, "capability.teams.channel_reply.list", MSK, res("teams_channel", "channelId"), CAP_CONTENT),
+  external("POST", `${MS}/teams/:teamId/channels/:channelId/messages`, "capability.teams.channel_message.send", MSK, res("teams_channel", "channelId"), GRAPH, `${CAP} Posts a Teams channel message.`),
+  external("POST", `${MS}/teams/:teamId/channels/:channelId/messages/:messageId/replies`, "capability.teams.channel_reply.send", MSK, res("teams_channel", "channelId"), GRAPH, `${CAP} Replies in a Teams channel thread.`),
+
+  external("POST", "/v1/direct-uploads/slack/files", "capability.slack.files.upload", SLACK_CAPABILITY, res("slack_file"), "Slack Web API", "cloudTransportRoute (MCP OAuth token, org from token); uploads the member's files to one Slack conversation as the member through their Slack connector credential. Bytes are not stored or audit evidence."),
 
   read("/v1/apps", "app.list", APP, res("artifact_view")),
   access("GET", "/v1/apps/:appId", "app.open", "app.access", res("artifact_view", "appId"), "Live apps execute their workflow (tool calls, run receipt write); response carries workflow result data and compiled HTML."),
@@ -287,11 +314,22 @@ export const integrationsAuditRoutes: readonly AuditRouteDeclaration[] = [
   change("POST", "/v1/llm-providers/:llmProviderId/member-credentials/:orgMembershipId/block", "llm_provider.member_credential.block", LLMC, res("llm_provider_member_credential", "orgMembershipId")),
 
   read("/v1/mcp-apps", "mcp_app.catalog.list", "mcp_app.catalog", res("mcp_app")),
+  change("POST", "/v1/mcp-apps", "mcp_app.deploy", "mcp_app.management", res("mcp_app"), "Requires artifactsCli. Same service call as the create_app tool: a new private Plugin and a tool-free artifact in it. The artifact is attached as the target resource. Source is never recorded."),
+  change("PUT", "/v1/mcp-apps/:appId", "mcp_app.redeploy", "mcp_app.management", res("mcp_app", "appId"), "Requires artifactsCli and editor access. Same service call as the update_app tool: the next revision of the artifact, keeping its tools and saved data. Source is never recorded."),
+  read("/v1/mcp-apps/:appId/share-link", "mcp_app.share_link.read", "mcp_app.sharing", res("mcp_app", "appId")),
+  read("/v1/mcp-apps/:appId/public-sharing", "mcp_app.public_sharing.read", "mcp_app.sharing", res("mcp_app", "appId")),
+  change("PUT", "/v1/mcp-apps/:appId/public-sharing", "mcp_app.public_sharing.update", "mcp_app.sharing", res("mcp_app", "appId"), "Changes access to a tool-free artifact for unsigned visitors."),
+  read("/v1/mcp-apps/:appId/storage", "mcp_app.storage.summary", "mcp_app.storage", res("mcp_app", "appId"), "Organization admin; counts and limits only."),
+  access("GET", "/v1/mcp-apps/:appId/storage/export", "mcp_app.storage.export", "mcp_app.storage", res("mcp_app", "appId"), "Organization admin; downloads organization data, including all members' personal rows."),
   read("/v1/mcp-connections", "mcp_connection.list", MCP, res("mcp_connection")),
   read("/v1/mcp-connections/presets", "mcp_connection.preset.list", MCP, res("mcp_connection_preset")),
+  read("/v1/mcp-connections/access-requests", "mcp_connection.access_request.list", MCP, res("connector_access_request"), "Own requests, or the pending and recently approved organization queue with both connector permissions."),
+  change("POST", "/v1/mcp-connections/access-requests", "mcp_connection.access_request.create", MCP, res("connector_access_request")),
+  change("POST", "/v1/mcp-connections/access-requests/:id/approve", "mcp_connection.access_request.approve", MCP, res("connector_access_request", "id"), "Records the decision only; does not grant access or create a connection."),
+  change("POST", "/v1/mcp-connections/access-requests/:id/decline", "mcp_connection.access_request.decline", MCP, res("connector_access_request", "id")),
   read("/v1/mcp-connections/:connectionId", "mcp_connection.read", MCP, res("mcp_connection", "connectionId")),
   read("/v1/mcp-connections/:connectionId/tool-policy", "mcp_connection.tool_policy.read", MCP, res("mcp_connection", "connectionId")),
-  read("/v1/mcp-connections/:connectionId/tools", "mcp_connection.tool.list", "mcp_connection.tools", res("mcp_connection", "connectionId"), "Upstream tools/list; conditional OAuth token refresh write."),
+  read("/v1/mcp-connections/:connectionId/tools", "mcp_connection.tool.list", "mcp_connection.tools", res("mcp_connection", "connectionId"), "Upstream tools/list; conditional OAuth token refresh write. With fallback=catalog, a sandbox sample connection the caller has not connected returns the built-in sample catalog without an upstream request."),
   read("/v1/mcp-connections/:connectionId/mcp-apps", "mcp_connection.mcp_app.list", "mcp_connection.tools", res("mcp_connection", "connectionId"), "Upstream tools/list; conditional OAuth token refresh write."),
   external("POST", "/v1/mcp-connections/:connectionId/tools/call", "mcp_connection.tool.call", "mcp_connection.tools", res("mcp_connection", "connectionId"), "Upstream MCP server (tools/call)", "Arbitrary upstream side effects; response carries upstream tool result (sensitive). Agents reach the same effect via the excluded /mcp/agent transport (service layer)."),
   change("POST", "/v1/mcp-connections/:connectionId/check", "mcp_connection.readiness.check", MCP, res("mcp_connection", "connectionId"), "Read-only upstream initialize/tools-list probe; records readiness and its time. No tool execution or credential response."),
@@ -332,7 +370,8 @@ export const integrationsAuditRoutes: readonly AuditRouteDeclaration[] = [
   change("PUT", "/v1/mcp-connections/:connectionId/slack-assistant", "slack_assistant.settings.update", SLACK, res("slack_assistant_installation", "connectionId"), "Signing secret write-only."),
   change("POST", "/v1/mcp-connections/:connectionId/slack-assistant/install", "slack_assistant.install.start", SLACK, res("slack_assistant_installation", "connectionId"), "Writes single-use install state; returns authorize URL."),
   handlerRoute("tenant_external", "GET", "/v1/integrations/slack/oauth/callback", "slack_assistant.install.complete", SLACK, res("slack_assistant_installation"), { external: "Slack (oauth.v2.access)", notes: "Attributed after the single-use DB state is consumed and the installing member's admin role is re-verified, before oauth.v2.access: org = installation organization, actor = installing member's user." }),
+  job("POST", "/v1/teams/messages", "teams_assistant.event.receive", "teams_assistant.webhook", res("teams_assistant_installation"), "not_recorded: src/teams-assistant/store.ts records the queued activity; member tool calls are audited at their destination routes", "handler", "Attributed to the configured organization and bot after Microsoft verifies the activity and the member binding resolves."),
   job("POST", "/v1/integrations/slack/:connectionId/events", "slack_assistant.event.receive", "slack_assistant.webhook", res("slack_assistant_installation", "connectionId"), "not_recorded: src/slack-assistant/worker.ts:processSlackEvent checkpoints slack_assistant_event status (operational record); the assistant's tool calls reach /mcp/agent and are recorded at destination routes or service actions", "handler", "Attributed right after the Slack signature verifies with the installation's signing secret (before the team/app check and enqueue): org = installation organization, actor service slack_installation:<connectionId>, origin webhook."),
   handlerRoute("tenant_change", "POST", "/v1/integrations/slack/:connectionId/commands", "slack_assistant.command.receive", "slack_assistant.webhook", res("slack_assistant_installation", "connectionId"), { notes: "Attributed after the installation signature verifies (actor service slack_installation:<connectionId>, origin webhook); returns an ephemeral connect link, no state change." }),
-  handlerRoute("tenant_change", "POST", "/v1/integrations/slack/:connectionId/interactions", "slack_assistant.interaction.receive", "slack_assistant.webhook", res("slack_assistant_installation", "connectionId"), { notes: "Attributed after the installation signature verifies (actor service slack_installation:<connectionId>, origin webhook). Records feedback locally." }),
+  handlerRoute("tenant_change", "POST", "/v1/integrations/slack/:connectionId/interactions", "slack_assistant.interaction.receive", "slack_assistant.webhook", res("slack_assistant_installation", "connectionId"), { notes: "Attributed after the installation signature verifies (actor service slack_installation:<connectionId>, origin webhook). Records feedback locally. A press on a choice button is only queued here (slack_assistant_event, type choice_pressed) and acknowledged; src/slack-assistant/worker.ts:processSlackEvent → choice.ts:settleSlackChoice then checks who pressed and the member's current slackRichMessages flag, records the first answer as that member's next assistant request, and calls Slack with the bot token (chat.update on the question, chat.postEphemeral for a refusal). Link buttons are acknowledged and nothing else. A Cloud coding push decision (Approve / Deny) is settled in the request instead: it is attributed to the verified requesting member and recorded in the approval transaction." }),
 ]

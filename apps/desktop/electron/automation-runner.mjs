@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto"
 import {
   connectionBlockerFromToolCalls,
   connectionBlockerMessage,
@@ -723,7 +724,12 @@ export async function requestJson(fetchImpl, baseUrl, token, requestPath, option
     },
     body: options.body === undefined ? undefined : JSON.stringify(options.body),
     signal: options.signal,
+    redirect: options.redirect,
   })
+  if (options.redirect === "error" && (response.redirected || (response.status >= 300 && response.status < 400))) {
+    await response.body?.cancel()
+    throw new Error("This request cannot follow redirects")
+  }
   const text = await response.text()
   let payload = null
   try { payload = text ? JSON.parse(text) : null } catch { /* handled below */ }
@@ -732,6 +738,7 @@ export async function requestJson(fetchImpl, baseUrl, token, requestPath, option
     Object.defineProperty(error, "status", { value: response.status })
     // The `error` name the server answered with. Not `code`: failures are classified by that elsewhere.
     if (typeof payload?.error === "string") Object.defineProperty(error, "responseError", { value: payload.error })
+    Object.defineProperty(error, "responseBody", { value: payload })
     throw error
   }
   return payload
@@ -1509,7 +1516,7 @@ export function createDesktopAutomationRunner(options) {
     if (stance === state.sessionReportStance && now() - state.sessionReportCheckedAt < sessionReportMinIntervalMs) return
     state.sessionReportStance = stance
     state.sessionReportCheckedAt = now()
-    state.sessionReportInFlight = (async () => {
+    state.sessionReportInFlight = Promise.resolve().then(async () => {
       try {
         const sessions = access === "all"
           ? await collectRunnerSessions({ getLocalRuntime: options.getLocalRuntime, fetchImpl, signal: state.controller.signal })
@@ -1554,7 +1561,7 @@ export function createDesktopAutomationRunner(options) {
           reportSessions(state)
         }
       }
-    })()
+    })
   }
 
   const credentialKey = (configuration) => `${configuration.baseUrl}\n${configuration.token}`
@@ -1651,11 +1658,19 @@ export function createDesktopAutomationRunner(options) {
     if (!state.recoveryKey) throw new Error("Session recovery was not negotiated")
     let entry = sessionRunners.get(state.recoveryKey)
     if (entry) return entry.runner
-    entry = { runner: null, reconcilePromise: null, watching: true }
+    entry = {
+      runner: null,
+      reconcilePromise: null,
+      watching: true,
+      tailPush: new Map(),
+      reportBackoff: new Map(),
+      nextReportRetryAt: Infinity,
+    }
     const recoveryKey = state.recoveryKey
     const accessKey = state.accessKey
     const baseUrl = state.configuration.baseUrl
     const account = state.account
+    const tailDigest = (tail) => createHash("sha256").update(JSON.stringify(tail?.messages ?? [])).digest("hex")
     // Loaded only after Den negotiated the feature-gated recovery capability;
     // released and feature-off credentials keep the legacy path untouched.
     entry.runner = (async () => {
@@ -1665,7 +1680,7 @@ export function createDesktopAutomationRunner(options) {
         import("./session-runner-journal.mjs"),
       ])
       const store = createDesktopSessionJournalStore(journal, baseUrl, account)
-      const deliver = (path, body, signal) => {
+      const deliver = (path, body, signal, redirect = undefined) => {
         // Never capture a bearer in an outbox or this closure. Rotation within
         // the signed account uses the current credential; switching accounts
         // must not acknowledge the old account's work with the new token.
@@ -1676,6 +1691,7 @@ export function createDesktopAutomationRunner(options) {
         return runnerRequest(live, path, {
           method: "POST",
           body,
+          redirect,
           signal: AbortSignal.any([signal, AbortSignal.timeout(lifecycleRequestTimeoutMs)]),
         }).then(() => undefined)
       }
@@ -1684,7 +1700,26 @@ export function createDesktopAutomationRunner(options) {
         computerRequests: options.computerRequests,
         creationOwner: journal.desktopSessionRunnerPartition(baseUrl, account),
       })
+      const readTail = (receipt, signal) => adapter.readTail(receipt, { limit: 20 }, signal)
+      const postProgress = async (id, progress, tail, signal) => {
+        const body = tail ? { ...progress, tail: { ...tail, messageCount: Math.max(tail.messageCount, progress.messageCount ?? 0) } } : progress
+        await deliver(`/v1/remote-session-commands/${encodeURIComponent(id)}/session`, body, signal, "error")
+        entry.reportBackoff.delete(id)
+        if (tail) entry.tailPush.set(id, { digest: tailDigest(tail), at: now() })
+      }
       return createSessionRunner({
+        canReportProgress: (id) => {
+          const backoff = entry.reportBackoff.get(id)
+          if (!backoff) return true
+          if (backoff.retryAt > now()) return false
+          backoff.retryAt = 0
+          return true
+        },
+        onProgressReportError: (id) => {
+          const attempts = Math.min(5, (entry.reportBackoff.get(id)?.attempts ?? 0) + 1)
+          const delay = Math.min(60_000, Math.round(5_000 * 2 ** (attempts - 1) * (0.8 + 0.4 * random())))
+          entry.reportBackoff.set(id, { attempts, retryAt: now() + delay })
+        },
         // Read on every use. A runner outlives its credential, so it allows
         // nothing more than sessions started remotely unless its own account
         // is connected, and nothing at all once its organization's choice is off.
@@ -1696,18 +1731,22 @@ export function createDesktopAutomationRunner(options) {
         store,
         transport: {
           complete: (id, body, signal) => deliver(`/v1/remote-session-commands/${encodeURIComponent(id)}/complete`, body, signal),
-          report: async (id, body, signal) => {
-            let tail = null
-            try {
-              const snapshot = await store.load()
-              const entry = snapshot.commands.find((item) => item.command.commandId === id)
-              if (entry?.receipt) {
-                tail = await adapter.read(entry.receipt, { from: "end", limit: 20, cursor: null }, signal)
-              }
-            } catch {
-              tail = null
+          report: async (id, body, signal, receipt) => {
+            const tail = await readTail(receipt, signal).catch(() => null)
+            await postProgress(id, body, tail, signal)
+          },
+          refreshReport: async (id, body, signal, receipt) => {
+            const previous = entry.tailPush.get(id)
+            const currentNow = now()
+            if (previous && currentNow - previous.at < REMOTE_SESSION_WATCH.fastPollMs) return false
+            const tail = await readTail(receipt, signal)
+            const digest = tailDigest(tail)
+            if (previous?.digest === digest) {
+              entry.tailPush.set(id, { digest, at: currentNow })
+              return false
             }
-            return deliver(`/v1/remote-session-commands/${encodeURIComponent(id)}/session`, tail ? { ...body, tail } : body, signal)
+            await postProgress(id, body, tail, signal)
+            return true
           },
           completeRequest: (id, body, signal) => deliver(`/v1/remote-session-requests/${encodeURIComponent(id)}/complete`, body, signal),
         },
@@ -1738,16 +1777,36 @@ export function createDesktopAutomationRunner(options) {
     if (!entry || !isCurrent(state)) return
     if (entry.reconcilePromise) return entry.reconcilePromise
     const promise = (async () => {
-      await runner.reconcile(state.controller.signal)
-      const journal = await runner.inspect()
-      if (journal.commands.length > 192 || journal.requests.length > 192) await runner.prune()
-      // The core observes nothing while access is off, and an attached session
-      // only while its owner allows all sessions, so until then it has no
-      // report for the fast poll to wait for.
-      const access = sessionAccess()
-      entry.watching = access !== "off" && journal.commands.some((command) => command.phase === "delivered"
-        && (command.command.kind !== "remote_session_attach" || access === "all")
-        && (!command.reportedProgress || !["idle", "error"].includes(command.reportedProgress.status)))
+      let reconciled = false
+      try {
+        await runner.reconcile(state.controller.signal)
+        reconciled = true
+      } finally {
+        try {
+          let journal = await runner.inspect()
+          if (journal.commands.length > 192 || journal.requests.length > 192) journal = await runner.prune()
+          const access = sessionAccess()
+          const sending = new Set(journal.requests.filter(r => r.request.action === "send" && r.completion === null).map(r => r.request.commandId))
+          const eligible = journal.commands.filter((command) => command.phase === "delivered"
+            && command.completionAcknowledged && command.reportRetirement === null && !sending.has(command.command.commandId)
+            && (command.command.kind === "remote_session_attach" ? access === "all" : access !== "off"))
+          const liveIds = new Set(journal.commands.filter(command => command.reportRetirement === null).map(command => command.command.commandId))
+          for (const id of entry.reportBackoff.keys()) if (!liveIds.has(id)) entry.reportBackoff.delete(id)
+          for (const id of entry.tailPush.keys()) if (!liveIds.has(id)) entry.tailPush.delete(id)
+          entry.nextReportRetryAt = Infinity
+          entry.watching = false
+          for (const command of eligible) {
+            const retryAt = entry.reportBackoff.get(command.command.commandId)?.retryAt ?? 0
+            if (retryAt > 0) {
+              entry.nextReportRetryAt = Math.min(entry.nextReportRetryAt, retryAt)
+            } else if (command.progress || !["idle", "error"].includes(command.reportedProgress?.status)) {
+              entry.watching = true
+            }
+          }
+        } catch (error) {
+          if (reconciled) throw error
+        }
+      }
     })().finally(() => {
       if (entry.reconcilePromise === promise) entry.reconcilePromise = null
     })
@@ -2055,9 +2114,10 @@ export function createDesktopAutomationRunner(options) {
       const runner = await getSessionRunner(state)
       const journal = await runner.inspect()
       if (journal.commands.some((command) => command.command.commandId === assignment.commandId)) {
-        await runner.execute(assignment, state.controller.signal)
+        const completion = await runner.execute(assignment, state.controller.signal)
         const entry = sessionRunners.get(state.recoveryKey)
-        if (entry && assignment.action === "send") entry.watching = true
+        if (entry && completion.status === "done" && assignment.action === "send"
+          && (entry.reportBackoff.get(assignment.commandId)?.retryAt ?? 0) <= now()) entry.watching = true
         return
       }
       // Sessions delivered by a released desktop predate the durable journal.
@@ -2156,8 +2216,9 @@ export function createDesktopAutomationRunner(options) {
    */
   const remoteSessionRequestLoop = async (state) => {
     while (isCurrent(state)) {
+      const entry = state.recoveryKey ? sessionRunners.get(state.recoveryKey) : null
       const active = state.watchers.size > 0
-        || (state.recoveryKey && (sessionRunners.get(state.recoveryKey)?.watching ?? true))
+        || (state.recoveryKey && ((entry?.watching ?? true) || (entry?.nextReportRetryAt ?? Infinity) <= now()))
         || Date.now() - state.lastRemoteActivityAt < requestPoll.activeWindowMs
       if (active) {
         await reconcileSessions(state).catch((error) => {

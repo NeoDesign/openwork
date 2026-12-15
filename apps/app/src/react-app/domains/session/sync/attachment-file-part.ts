@@ -1,9 +1,15 @@
 import type { FilePartInput, TextPartInput } from "@opencode-ai/sdk/v2/client";
 
 import type { ComposerAttachment } from "../../../../app/types";
+import { markFeatureUsed } from "@/app/lib/den";
+import type { OpenworkServerClient } from "@/app/lib/openwork-server";
+import { canAnalyzeRecording, recordingFindings, type MediaAnalysisModel } from "./media-understanding";
 import { attachmentNoteText } from "../../../../app/lib/v2-prompt-context";
 import { compressImageFile } from "./image-compression";
 import { joinWorkspaceRelativePath, toFileUrl } from "./prompt-file-parts";
+import { WORKSPACE_INBOX_ROOT } from "@/components/ui/file-actions/chat-attachment-url";
+
+export { isChatAttachmentUrl } from "@/components/ui/file-actions/chat-attachment-url";
 
 type AttachmentKind = "image" | "file";
 
@@ -28,6 +34,7 @@ type InboxUploadResult = {
 
 type ChatAttachmentUploadClient = {
   uploadInbox: (workspaceId: string, file: File, options?: { path?: string }) => Promise<InboxUploadResult>;
+  analyzeMedia?: OpenworkServerClient["analyzeMedia"];
 };
 
 export type ChatAttachmentWorkspaceEndpoint = {
@@ -44,7 +51,6 @@ type UploadedChatAttachment = {
   file: AttachmentFile;
 };
 
-const WORKSPACE_INBOX_ROOT = ".opencode/openwork/inbox";
 const MAX_PATH_COMPONENT_BYTES = 255;
 const UTF8_ENCODER = new TextEncoder();
 
@@ -269,12 +275,10 @@ export function buildChatAttachmentInboxPath(input: { sessionId: string; filenam
   return `chat-attachments/${session}/${prefix}${filename}`;
 }
 
-export function isChatAttachmentUrl(url: string) {
-  return url.startsWith("file://") && url.includes(`/${WORKSPACE_INBOX_ROOT}/chat-attachments/`);
-}
-
 export function workspaceInboxPath(inboxRelativePath: string) {
-  return joinWorkspaceRelativePath(WORKSPACE_INBOX_ROOT, inboxRelativePath);
+  return inboxRelativePath.startsWith(`${WORKSPACE_INBOX_ROOT}/`)
+    ? inboxRelativePath
+    : joinWorkspaceRelativePath(WORKSPACE_INBOX_ROOT, inboxRelativePath);
 }
 
 function uploadErrorMessage(filename: string, error: unknown) {
@@ -290,7 +294,7 @@ function attachmentPathNotePart(uploaded: UploadedChatAttachment[]): TextPartInp
     metadata: {
       openworkAttachments: binaryFiles.map((item) => ({ filename: item.filename, mime: item.mime, url: item.url, bytes: item.bytes })),
     },
-    text: attachmentNoteText(uploaded, { hasBinaryFiles: binaryFiles.length > 0 }),
+    text: attachmentNoteText(uploaded),
   };
 }
 
@@ -319,6 +323,7 @@ export type WorkspaceAttachmentParts = {
   note: TextPartInput;
   files: Array<FilePartInput | null>;
   workspaceFiles?: Array<{ filename: string; mime: string; url: string }>;
+  mediaContext?: TextPartInput;
 };
 
 export async function composerAttachmentsToWorkspaceFileParts(input: {
@@ -328,6 +333,7 @@ export async function composerAttachmentsToWorkspaceFileParts(input: {
   workspaceRoot: string;
   createId?: () => string;
   preserveWorkspaceFiles?: boolean;
+  mediaAnalysis?: { model: MediaAnalysisModel; question: string; assertCurrent?: () => void };
 }): Promise<WorkspaceAttachmentParts | null> {
   if (input.attachments.length === 0) return null;
 
@@ -342,6 +348,7 @@ export async function composerAttachmentsToWorkspaceFileParts(input: {
   }
 
   const uploaded: UploadedChatAttachment[] = [];
+  const findings: Array<{ filename: string; analysis: string }> = [];
   for (const attachment of input.attachments) {
     const file = await compressImageFile(attachment.file);
     const metadata = resolveAttachmentFileMetadata(file);
@@ -379,10 +386,32 @@ export async function composerAttachmentsToWorkspaceFileParts(input: {
       url: toFileUrl(absolutePath),
       file,
     });
+
+    const media = input.mediaAnalysis;
+    if (media && canAnalyzeRecording(metadata.filename, media.model)) {
+      media.assertCurrent?.();
+      try {
+        const response = await input.endpoint.client.analyzeMedia?.(workspaceId, {
+          providerId: media.model.providerId,
+          model: media.model.model,
+          path: result.path,
+          question: media.question,
+        });
+        if (typeof response?.analysis !== "string" || !response.analysis.trim()) {
+          throw new Error("The workspace did not return any recording findings.");
+        }
+        findings.push({ filename: metadata.filename, analysis: response.analysis });
+      } catch (cause) {
+        throw new Error(`Could not analyze the recording "${metadata.filename}". Your message was not sent.`, { cause });
+      }
+      media.assertCurrent?.();
+      markFeatureUsed("mediaUnderstanding");
+    }
   }
 
   return {
     note: attachmentPathNotePart(uploaded),
+    ...(findings.length ? { mediaContext: { type: "text", synthetic: true, text: recordingFindings(findings) } } : {}),
     files: await Promise.all(uploaded.map(uploadedAttachmentFilePart)),
     ...(input.preserveWorkspaceFiles ? { workspaceFiles: uploaded.map(({ filename, mime, url }) => ({ filename, mime, url })) } : {}),
   };

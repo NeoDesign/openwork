@@ -41,6 +41,26 @@ describe("truthful upload approval choices", () => {
   });
 });
 
+describe("computer-routed approvals", () => {
+  test.each([
+    ["shell", "uname -s", "Approve shell?", "Run a shell command on Studio Mac?"],
+    ["read", "/shared/brief.md", "Read files?", "Read files on Studio Mac?"],
+    ["edit", "/shared/draft.md", "Modify files?", "Modify files on Studio Mac?"],
+  ])("only the %s title changes when a computer is named", (action, scope, localTitle, remoteTitle) => {
+    const request: PendingPermission = { id: "per_one", sessionID: "ses_one", permission: action,
+      patterns: [scope], always: ["*"], metadata: { action }, receivedAt: 1, protocol: "v2" };
+    const render = (metadata: PendingPermission["metadata"]) => renderToStaticMarkup(
+      <PermissionApprovalPanel permission={{ ...request, metadata }} respondPermission={() => {}} safeStringify={() => "details"} />,
+    );
+    const local = render(request.metadata);
+    expect(local).toContain(`>${localTitle}</div>`);
+    expect(local).toContain(`title="${scope}"`);
+    expect(local).toContain("Allow for session");
+    for (const computer of ["", "  ", 42]) expect(render({ action, computer })).toBe(local);
+    expect(render({ action, computer: "Studio Mac" })).toBe(local.replace(`>${localTitle}</div>`, `>${remoteTitle}</div>`));
+  });
+});
+
 describe("one approval card for every file sent to a connected account", () => {
   const kinds = ["drive_upload_file", "drive_push_file", "gmail_create_draft_with_attachments", "outlook_create_draft_with_attachments"];
   const send = (kind: string, remember: string[]): PendingPermission => ({ id: "per_one", sessionID: "ses_one", permission: kind,
@@ -64,5 +84,27 @@ describe("one approval card for every file sent to a connected account", () => {
     expect(once).toContain("Allow once");
     expect(once).not.toContain("Allow for this chat");
     expect(once).toContain("This approval covers this send only.");
+  });
+
+  test.each([true, false])("Slack shows the destination and filenames with single-use approval (fileSend metadata: %s)", (withFileSend) => {
+    const kind = "slack_upload_files";
+    const basenames = ["chart-1.png", "chart-2.png", "chart-3.png", "chart-4.png"];
+    const directory = "/workspace/private/reports";
+    const paths = basenames.map(name => `${directory}/${name}`);
+    const target = "Slack thread 1700000000.000100 in C0TESTCHAN1";
+    const request: PendingPermission = {
+      ...send(kind, []),
+      patterns: paths,
+      metadata: { paths, target, ...(withFileSend ? { fileSend: { kind, remember: [] } } : {}) },
+    };
+    const html = renderToStaticMarkup(<PermissionApprovalPanel permission={request} respondPermission={() => {}} />);
+    const visible = html.replace(/<details\b[^>]*>[\s\S]*?<\/details>/g, "");
+    expect(visible).toContain("Upload files to Slack?");
+    expect(visible).toContain("People in that conversation will see these files right away.");
+    expect(visible).toContain("whitespace-pre-line");
+    expect(visible).toContain(`>${[target, ...basenames].join("\n")}</div>`);
+    expect(visible).not.toContain(directory);
+    expect(visible).toContain("Allow once");
+    for (const label of ["Allow for this chat", "Always allow", "Allow for session"]) expect(visible).not.toContain(label);
   });
 });

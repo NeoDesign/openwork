@@ -20,8 +20,11 @@ import { isActiveWorkSessionStatus, isNeedsAttentionSessionStatus } from "../sid
 import { useSessionModelStore } from "../surface/session-model-store";
 import type { ArchiveSessionOptions, ArchiveSessionOutcome } from "../sidebar/use-session-archive";
 import { useSessionActivityStore } from "../status/session-activity-store";
-import { selectSessionAttention } from "../status/session-attention";
-import { isSameWorkbenchSession, useWorkbenchStore } from "../chat/workbench-store";
+import { getRemoteThreadWorkingSessionIds } from "../remote-threads/remote-thread-store";
+import { useBackgroundJobStore } from "../status/background-job-store";
+import { useBackgroundShellStore } from "../status/background-shell-store";
+import { backgroundWorkingSessionIds, selectSessionAttention, workspaceBackgroundSources } from "../status/session-attention";
+import { isSameWorkbenchSession, useWorkbenchStore, workbenchSideChatsOf } from "../chat/workbench-store";
 import { controlWorkspaceLabel as workspaceLabel, listControlSessions, type ControlSessionLike as SessionLike } from "./list-control-sessions";
 import { sessionTreeQuery } from "./session-tree-query";
 import { SESSION_TREE_QUERY_ID } from "@openwork/types/session-link";
@@ -50,6 +53,7 @@ type UseSessionControlActionsInput = {
   reloadWorkspaceSessions: (workspaceId: string) => Promise<void>;
   archiveSession: (sessionId: string, archived: boolean, options?: ArchiveSessionOptions) => Promise<ArchiveSessionOutcome>;
   sessionTreeEnabled?: boolean;
+  onPinSession?: (workspaceId: string, sessionId: string) => void;
 };
 
 const ARCHIVE_TARGET_WORKING_HINT = "This session is still working. If the user wants it closed, ask them to stop it in the app (or wait until session.list_sessions reports working=false), then archive. If not, leave it running.";
@@ -98,6 +102,7 @@ export function useSessionControlActions(input: UseSessionControlActionsInput) {
     workspaces,
     archiveSession,
     sessionTreeEnabled,
+    onPinSession,
   } = input;
   const pinnedIds = useSessionManagementStore((s) => s.pinnedIds);
   const checkDesktopRestriction = useCheckDesktopRestriction();
@@ -185,7 +190,7 @@ export function useSessionControlActions(input: UseSessionControlActionsInput) {
   const listSessionsControlAction = useMemo<OpenworkControlAction>(() => ({
     id: "session.list_sessions",
     label: "List available sessions",
-    description: "Return every loaded session across workspaces (pinned first, then newest). Entries include `pinned`, `status` (idle, thinking, responding, waiting, compacting, error), `working` (own work or known busy/waiting descendants), `descendantActivity` ({ busy, waiting, unknown } counts), `inventoryComplete` (false when referenced descendant activity is unreadable; unknown alone does not imply working) and `model` ({ providerId, modelId, variant, displayName?, providerName? }: the model and reasoning effort the session is bound to, null before any model is bound). Check `working` before session.archive. Pass `limit` to cap the count or `workspaceId` to narrow to one workspace.",
+    description: "Return every loaded session across workspaces (pinned first, then newest). Entries include `pinned`, `status` (idle, thinking, responding, waiting, compacting, error), `working` (own work, known busy/waiting descendants, or running background shells, engine jobs, or remote threads), `descendantActivity` ({ busy, waiting, unknown } counts), `inventoryComplete` (false when referenced descendant activity is unreadable; unknown alone does not imply working) and `model` ({ providerId, modelId, variant, displayName?, providerName? }: the model and reasoning effort the session is bound to, null before any model is bound). A session error remains `status: error` even if background work or descendant activity makes `working` true. Check `working` before session.archive. Pass `limit` to cap the count or `workspaceId` to narrow to one workspace.",
     kind: "query",
     effects: { data: "read", ui: "none", external: false },
     sideEffect: "none",
@@ -201,6 +206,9 @@ export function useSessionControlActions(input: UseSessionControlActionsInput) {
         modelCatalogByWorkspaceId[workspace.id] = await workspaceModels(workspace).catch(() => []);
       }));
       const activity = useSessionActivityStore.getState();
+      const { jobsByWorkspaceId } = useBackgroundJobStore.getState();
+      const { booksByWorkspaceId } = useBackgroundShellStore.getState();
+      const remoteWorking = getRemoteThreadWorkingSessionIds();
       const attentionByWorkspaceId = new Map<string, ReturnType<typeof selectSessionAttention>>();
       return listControlSessions(args, {
         workspaces,
@@ -218,6 +226,7 @@ export function useSessionControlActions(input: UseSessionControlActionsInput) {
               (id) => ids.map((wid) => activity.statusesByWorkspaceId[wid]?.[id]).find((status) => status !== undefined),
               (id) => ids.map((wid) => activity.waitingByWorkspaceId[wid]?.[id]).find((kind) => kind !== undefined),
               (id) => ids.flatMap((wid) => activity.recordsByWorkspaceId[wid]?.[id]?.childSessionIds ?? []),
+              backgroundWorkingSessionIds({ ...workspaceBackgroundSources(workspaceId, runtimeId, booksByWorkspaceId, jobsByWorkspaceId), remoteWorking }),
             );
             attentionByWorkspaceId.set(workspaceId, attention);
           }
@@ -247,8 +256,8 @@ export function useSessionControlActions(input: UseSessionControlActionsInput) {
           workbench.focusPane("primary");
           return { ok: true, sessionId, reused: "primary-pane" };
         }
-        if (isSameWorkbenchSession(target, workbench.secondary)) {
-          workbench.focusPane("secondary");
+        if (workbenchSideChatsOf(workbench, workbench.primary).some((chat) => isSameWorkbenchSession(chat, target))) {
+          workbench.focusSideChat(target);
           return { ok: true, sessionId, reused: "secondary-pane" };
         }
       }
@@ -448,14 +457,15 @@ export function useSessionControlActions(input: UseSessionControlActionsInput) {
       if (!store.getState().pinnedIds.includes(sessionId)) {
         const workspace = findSessionWorkspace(workspaces, sessionsByWorkspaceId, sessionId);
         const session = workspace && sessionsByWorkspaceId[workspace.id]?.find(session => session.id === sessionId);
-        if (!session) return { ok: false, error: "Session was not found in the current session list" };
+        if (!workspace || !session) return { ok: false, error: "Session was not found in the current session list" };
         if ((session.time?.archived ?? 0) > 0) return { ok: false, error: "Archived sessions cannot be pinned. Unarchive the session first." };
+        onPinSession?.(workspace.id, sessionId);
       }
       store.getState().togglePin(sessionId);
       const pinned = store.getState().pinnedIds.includes(sessionId);
       return { ok: true, sessionId, pinned };
     },
-  }), [sessionsByWorkspaceId, workspaces]);
+  }), [onPinSession, sessionsByWorkspaceId, workspaces]);
   useControlAction(pinControlAction);
 
   const archiveControlAction = useMemo<OpenworkControlAction>(() => ({

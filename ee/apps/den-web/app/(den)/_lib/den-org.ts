@@ -1,7 +1,9 @@
-import type { BillingPlanTier } from "@openwork/types/den/billing-plans";
+import type { DesktopUpdateMode } from "@openwork/types/den/desktop-policies";
+import { isBillingPlanTier, type BillingPlanTier } from "@openwork/types/den/billing-plans";
 import { parseDeploymentCapabilities, type DeploymentCapabilities } from "@openwork/types/den/deployment-capabilities";
 import { mapFeatures, type FeatureMap } from "@openwork/features";
 import { BUILT_IN_ROLES } from "./role-catalog";
+import { parseSsoDomainRecords, type SsoDomainRecord } from "./sso-domain-verification";
 import { PERMISSION_KEYS, getPermissionDefinition, isPermissionKey, isPermissionOwnerOnlyByDefault, permissionDefaultKeys, type PermissionKey } from "@openwork/types/den/permissions";
 
 export type DenOrgSummary = {
@@ -195,7 +197,10 @@ function isConfigTokenScope(value: unknown): value is DenConfigTokenScope {
   return typeof value === "string" && (DEN_CONFIG_TOKEN_SCOPES as readonly string[]).includes(value);
 }
 
+export type DenOrgScimTeamLink = { groupId: string; teamId: string; name: string; grantsOrganizationAdmin: boolean };
+
 export type DenOrgScimConnection = {
+  linkableTeams: DenOrgScimTeamLink[];
   id: string;
   providerId: string;
   organizationId: string;
@@ -234,6 +239,7 @@ export type DenOrgSsoConnection = {
   domainVerificationHost: string;
   domainVerificationDnsName: string;
   domainVerificationDnsNames: Array<{ domain: string; dnsName: string }>;
+  domainVerificationRecords: SsoDomainRecord[];
   oidc: {
     clientId: string | null;
     scopes: string[];
@@ -318,9 +324,11 @@ export type DenOrgCapabilities = {
   openworkWeb: boolean;
   cloud: boolean;
   workbot?: boolean;
+  enterpriseByCard?: boolean;
 };
 
 export type DenOrganizationMetadata = {
+  desktopUpdateMode?: DesktopUpdateMode;
   allowedDesktopVersions?: string[];
   requireSso?: boolean;
   restrictDomainToSso?: boolean;
@@ -687,6 +695,10 @@ export function getAnalyticsRoute(orgSlug?: string | null): string {
   return `${getOrgDashboardRoute(orgSlug)}/analytics`;
 }
 
+export function getConnectedAppsRoute(): string {
+  return `${getOrgDashboardRoute()}/connected-apps`;
+}
+
 export function getMyUsageRoute(orgSlug?: string | null): string {
   return `${getOrgDashboardRoute(orgSlug)}/my-usage`;
 }
@@ -724,7 +736,11 @@ export function getEveryoneBrowserRoute(orgSlug?: string | null): string {
 }
 
 export function getMembersTeamsRoute(orgSlug?: string | null): string {
-  return `${getMembersRoute(orgSlug)}?tab=teams`;
+  return `${getMembersRoute(orgSlug)}/teams`;
+}
+
+export function getMembersRolesRoute(orgSlug?: string | null): string {
+  return `${getMembersRoute(orgSlug)}/roles`;
 }
 
 export function getNewRoleRoute(orgSlug?: string | null): string {
@@ -757,6 +773,11 @@ export function getLibraryLlmProviderRoute(orgSlug: string | null | undefined, p
 
 export function getLlmProvidersRoute(orgSlug?: string | null): string {
   return getCustomLlmProvidersRoute(orgSlug);
+}
+
+export function computerSettingsRoute(context: DenOrgContext | null | undefined, access: DenOrgAccessFlags) {
+  if (!context || !access.canViewComputers || !access.canViewSettings || !orgFeatureEnabled(context, "computers") || !orgFeatureEnabled(context, "orgSettingsNavigation")) return undefined;
+  return `${getComputersRoute(context.organization.slug)}?tab=settings`;
 }
 
 export function getComputersRoute(orgSlug?: string | null): string {
@@ -932,6 +953,10 @@ export function getConfigRoute(orgSlug?: string | null, tab?: ConfigTab): string
   return tab && tab !== "overview" ? `${base}?tab=${tab}` : base;
 }
 
+export function getCapabilitiesRoute(orgSlug?: string | null): string {
+  return `${getOrgDashboardRoute(orgSlug)}/capabilities`;
+}
+
 export function getConfigChangeRequestRoute(orgSlug: string | null | undefined, changeRequestId: string): string {
   return `${getConfigRoute(orgSlug)}/changes/${encodeURIComponent(changeRequestId)}`;
 }
@@ -994,6 +1019,18 @@ export function getGithubIntegrationRoute(orgSlug?: string | null): string {
 
 export function getMcpConnectionsRoute(orgSlug?: string | null): string {
   return `${getOrgDashboardRoute(orgSlug)}/mcp-connections`;
+}
+
+export function getCloudCodingRoute(orgSlug?: string | null): string {
+  return `${getOrgDashboardRoute(orgSlug)}/cloud-coding`;
+}
+
+export function getSecretsRoute(orgSlug?: string | null): string {
+  return `${getOrgDashboardRoute(orgSlug)}/secrets`;
+}
+
+export function getSecretDetailRoute(orgSlug: string | null | undefined, secretId: string): string {
+  return `${getSecretsRoute(orgSlug)}/${encodeURIComponent(secretId)}`;
 }
 
 export function getMcpConnectionRoute(orgSlug: string | null | undefined, connectorId: string): string {
@@ -1099,7 +1136,7 @@ export function parseOrgListPayload(payload: unknown): {
         orgMemberId,
         membershipId,
         memberCount: typeof entry.memberCount === "number" ? entry.memberCount : 0,
-        planTier: entry.planTier === "free" || entry.planTier === "team" || entry.planTier === "enterprise" ? entry.planTier : null,
+        planTier: isBillingPlanTier(entry.planTier) ? entry.planTier : null,
         isSandbox: asBoolean(entry.isSandbox),
         createdAt: asIsoString(entry.createdAt),
         updatedAt: asIsoString(entry.updatedAt),
@@ -1329,6 +1366,7 @@ function parseOrgCapabilities(value: unknown): DenOrgCapabilities {
     openworkWeb: value.openworkWeb === true,
     cloud: value.cloud === true,
     workbot: value.workbot === true,
+    enterpriseByCard: value.enterpriseByCard === true,
   };
 }
 
@@ -1499,6 +1537,10 @@ export function parseOrgScimPayload(payload: unknown): {
           providerId,
           organizationId,
           groupMappingMode,
+          linkableTeams: Array.isArray(rawConnection.linkableTeams) ? rawConnection.linkableTeams.flatMap((row) => {
+            if (!isRecord(row) || typeof row.groupId !== "string" || typeof row.teamId !== "string" || typeof row.name !== "string") return [];
+            return [{ groupId: row.groupId, teamId: row.teamId, name: row.name, grantsOrganizationAdmin: row.grantsOrganizationAdmin === true }];
+          }) : [],
           createdAt: asIsoString(rawConnection.createdAt),
           updatedAt: asIsoString(rawConnection.updatedAt),
         } satisfies DenOrgScimConnection;
@@ -1556,6 +1598,7 @@ function parseOrgSsoConnection(raw: Record<string, unknown>): DenOrgSsoConnectio
         return entryDomain && dnsName ? [{ domain: entryDomain, dnsName }] : [];
       })
     : [];
+  const shownDnsNames = dnsNames.length > 0 ? dnsNames : [{ domain: domains[0] ?? domain, dnsName: domainVerificationDnsName }];
   return {
     id,
     providerId,
@@ -1576,7 +1619,8 @@ function parseOrgSsoConnection(raw: Record<string, unknown>): DenOrgSsoConnectio
     domainVerified: asBoolean(raw.domainVerified),
     domainVerificationHost,
     domainVerificationDnsName,
-    domainVerificationDnsNames: dnsNames.length > 0 ? dnsNames : [{ domain: domains[0] ?? domain, dnsName: domainVerificationDnsName }],
+    domainVerificationDnsNames: shownDnsNames,
+    domainVerificationRecords: parseSsoDomainRecords(raw.domainVerificationRecords, shownDnsNames, domainVerificationHost),
     oidc: rawOidc
       ? {
           clientId: asString(rawOidc.clientId),
@@ -1608,13 +1652,18 @@ function parseOrgSsoConnection(raw: Record<string, unknown>): DenOrgSsoConnectio
 export function parseOrgSsoPayload(payload: unknown): {
   connection: DenOrgSsoConnection | null;
   domainVerificationToken: string | null;
+  domainVerificationExpiresAt: string | null;
 } {
   if (!isRecord(payload)) {
-    return { connection: null, domainVerificationToken: null };
+    return { connection: null, domainVerificationToken: null, domainVerificationExpiresAt: null };
   }
 
   const connection = isRecord(payload.connection) ? parseOrgSsoConnection(payload.connection) : null;
-  return { connection, domainVerificationToken: asString(payload.domainVerificationToken) };
+  return {
+    connection,
+    domainVerificationToken: asString(payload.domainVerificationToken),
+    domainVerificationExpiresAt: asString(payload.domainVerificationExpiresAt),
+  };
 }
 
 export function parseOrgSsoConnectionsPayload(payload: unknown): DenOrgSsoConnection[] {

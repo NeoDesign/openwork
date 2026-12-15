@@ -1,3 +1,4 @@
+import { connectionQuestionInstructions } from "../openwork-agent-prompt.js";
 import { openworkReadTransport, type OpenworkEngine, type OpenworkEngineReader } from "./openwork-read-transport.js";
 import { assertSessionContinuation } from "./opencode-stop-fence-client.js";
 import { createV2ReadAdapter, readV2NativeMessage, readV2NativeMessages, readV2SessionActivity } from "../opencode-v2-read-adapter.js";
@@ -29,7 +30,9 @@ import {
   type OpenworkSessionModel,
 } from "@openwork/types/openwork-affordance";
 import { automationProposalSchema } from "@openwork/types/automations";
+import { personalAgentProposalSchema } from "@openwork/types/den/personal-agents";
 import { withOnceTimestamp } from "../automation-proposal-input.js";
+import { withNumberedWeekdays } from "../agent-proposal-input.js";
 import { SESSION_TREE_QUERY_ID, sessionLinkMetadata, type SessionLink } from "@openwork/types/session-link";
 import {
   appendAgentInstructions,
@@ -43,6 +46,7 @@ import {
   resolveOpenWorkExtensionDiscoveryInstruction,
   type OpenCodeContext,
   type OpenWorkEngineMcpStatusClient,
+  type OpenWorkEngineMcpStatusSource,
 } from "./openwork-extensions-preview-steering.js";
 import {
   buildOpenworkProviderContributions,
@@ -343,6 +347,15 @@ async function serverGet(path: string): Promise<unknown> {
   return payload;
 }
 
+async function personalAgentsEnabled(): Promise<boolean> {
+  try {
+    const payload = await serverGet("/managed-policy/personal-agents");
+    return isRecord(payload) && payload.enabled === true;
+  } catch {
+    return false;
+  }
+}
+
 async function readConnectSkillDescriptors(): Promise<ConnectSkillDescriptor[]> {
   try {
     const parsed = connectSkillsEnvelopeSchema.safeParse(
@@ -374,17 +387,23 @@ async function readEngineMcpDescriptors(
   }
 }
 
-async function readOpenworkAgentContext(
-  engineMcpStatusClient: OpenWorkEngineMcpStatusClient | undefined,
-  engineMcpStatusDirectory: string | undefined,
-): Promise<Record<string, unknown>> {
-  const [uiResult, skills, mcps] = await Promise.all([
-    uiControlRequest("context"),
+export function readOpenworkUiContext() {
+  return uiControlRequest("context");
+}
+
+export async function readOpenworkAgentContext({
+  client, directory, includeProviderAffordances = true,
+}: OpenWorkEngineMcpStatusSource & { includeProviderAffordances?: boolean } = {}): Promise<Record<string, unknown>> {
+  const [uiResponse, skills, mcps] = await Promise.all([
+    readOpenworkUiContext(),
     readConnectSkillDescriptors(),
-    readEngineMcpDescriptors(engineMcpStatusClient, engineMcpStatusDirectory),
+    readEngineMcpDescriptors(client, directory),
   ]);
-  const contributions = buildOpenworkProviderContributions(skills, mcps);
+  const { personalAgentsEnabled: agentsEnabled, ...uiFields } = isRecord(uiResponse) ? uiResponse : {};
+  const uiResult = isRecord(uiResponse) ? uiFields : uiResponse;
+  const contributions = buildOpenworkProviderContributions(skills, mcps, agentsEnabled === true);
   const providerAffordances = contributions.flatMap((contribution) => contribution.affordances);
+  const providers = includeProviderAffordances ? contributions : contributions.map(({ affordances, ...provider }) => provider);
   const uiContext = isRecord(uiResult) && isRecord(uiResult.context) ? uiResult.context : null;
   if (!uiContext) {
     return {
@@ -392,7 +411,7 @@ async function readOpenworkAgentContext(
       context: null,
       ui: uiResult,
       availableAffordances: providerAffordances,
-      contributions,
+      contributions: providers,
     };
   }
   const uiAffordances = Array.isArray(uiContext.availableAffordances)
@@ -403,7 +422,7 @@ async function readOpenworkAgentContext(
     context: {
       ...uiContext,
       availableAffordances: [...uiAffordances, ...providerAffordances],
-      contributions,
+      contributions: providers,
     },
   };
 }
@@ -489,6 +508,16 @@ async function executeOpenworkAffordance(
     return affordanceResult(
       request.id,
       proposeAutomation(request.args ?? {}, context),
+      affordanceProposalEffects,
+    );
+  }
+  if (request.id === "agent.propose") {
+    if (!await personalAgentsEnabled()) {
+      return unavailableAffordance(request.id, "Agents are not turned on for this organization.");
+    }
+    return affordanceResult(
+      request.id,
+      proposePersonalAgent(request.args ?? {}),
       affordanceProposalEffects,
     );
   }
@@ -1602,6 +1631,17 @@ function proposeAutomation(rawArgs: unknown, context: OpenCodeContext): object {
   };
 }
 
+function proposePersonalAgent(rawArgs: unknown): object {
+  const proposal = personalAgentProposalSchema.parse(withNumberedWeekdays(rawArgs));
+  return {
+    ok: true,
+    kind: "agent-proposal",
+    proposal: { ...proposal, connectorNames: proposal.connectorNames ?? [] },
+    created: false,
+    limitation: "Nothing exists yet. The card now on screen asks the person \"Start like this?\"; the agent, its routine and its first run start only when they say yes there. Do not describe the card or what happens next, and do not create the agent yourself.",
+  };
+}
+
 async function postJson(path: string, body: ExtensionActionPayload | Record<string, unknown>, signal?: AbortSignal, gmailAttachment = false): Promise<unknown> {
   const transport = openworkReadTransport.getStore();
   if (transport) return transport.post(path, body, signal);
@@ -1690,7 +1730,7 @@ export const OpenWorkExtensionsPreview = async (factoryInput?: unknown, _options
       args: {},
       async execute() {
         const [context, routing, skills, automations] = await Promise.all([
-          readOpenworkAgentContext(engineMcpStatusClient, engineMcpStatusDirectory),
+          readOpenworkAgentContext({ client: engineMcpStatusClient, directory: engineMcpStatusDirectory }),
           resolveOpenWorkExtensionDiscoveryInstruction({ context: factoryContext }, fetch, {
             client: engineMcpStatusClient,
             directory: engineMcpStatusDirectory,
@@ -1699,7 +1739,10 @@ export const OpenWorkExtensionsPreview = async (factoryInput?: unknown, _options
           resolveOpenWorkAutomationInstruction(),
         ]);
         return JSON.stringify(
-          { ...context, instructions: { routing, skills, automations } },
+          { ...context, instructions: {
+            routing, skills, automations,
+            connectionQuestions: connectionQuestionInstructions(context),
+          } },
           null,
           2,
         );
@@ -1724,3 +1767,5 @@ export const OpenWorkExtensionsPreview = async (factoryInput?: unknown, _options
   },
   };
 };
+
+export default { id: "openwork-extensions-preview", server: OpenWorkExtensionsPreview };

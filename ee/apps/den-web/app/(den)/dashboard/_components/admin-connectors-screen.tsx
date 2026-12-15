@@ -18,9 +18,11 @@ import { LibraryCompactRow, LibraryCompactSection, LibraryCompactSkeleton, Libra
 import { DenButton } from "../../_components/ui/button";
 import { connectorNeedsFirstCheck, connectorReadinessState, connectorReadinessNote } from "./connector-readiness";
 import { useCheckMcpConnection, useRefreshUncheckedConnections } from "./mcp-connections-data";
-import { getOrgAccessFlags } from "../../_lib/den-org";
+import { getOrgAccessFlags, orgFeatureEnabled } from "../../_lib/den-org";
+import { ConnectorRequestInbox } from "./connector-request-inbox";
 import { connectorSetupUnfinished, finishSetupHref } from "./admin-connectors";
 import { type ExternalMcpConnection, isNativeProviderConnectionId, useDeleteMcpConnection, useMcpConnections } from "./mcp-connections-data";
+import { WrittenRulesCard } from "./tool-permissions/written-rules";
 
 const FILTER_AFTER = 10;
 
@@ -51,7 +53,8 @@ export function AdminConnectorsScreen() {
   const usable = useMcpConnections("usable");
   const deleteConnection = useDeleteMcpConnection();
   const checkConnection = useCheckMcpConnection();
-  const canCheck = orgContext ? getOrgAccessFlags(orgContext.currentMember.role, orgContext.currentMember.isOwner, orgContext.currentMember.permissions).canManageConnections : false;
+  const access = orgContext ? getOrgAccessFlags(orgContext.currentMember.role, orgContext.currentMember.isOwner, orgContext.currentMember.permissions) : null;
+  const canCheck = access?.canManageConnections === true;
   const prefetchCatalog = usePrefetchConnectorCatalog();
   const [query, setQuery] = useState("");
   const viewerId = orgContext?.currentMember.id ?? null;
@@ -59,6 +62,9 @@ export function AdminConnectorsScreen() {
   const needle = query.trim().toLowerCase();
   const visible = needle ? all.filter((connection) => connection.name.toLowerCase().includes(needle)) : all;
   const empty = !connections.isLoading && !connections.error && all.length === 0;
+  const writtenRules = orgContext && orgContext.deploymentCapabilities.deployment === "cloud"
+    && getOrgAccessFlags(orgContext.currentMember.role, orgContext.currentMember.isOwner, orgContext.currentMember.permissions).isAdmin
+    ? <WrittenRulesCard key={orgContext.organization.id} orgId={orgContext.organization.id} /> : null;
 
   const refreshUnchecked = useRefreshUncheckedConnections();
   const requested = useRef(new Set<string>());
@@ -167,6 +173,10 @@ export function AdminConnectorsScreen() {
         )}
       </div>
 
+      {orgContext && canCheck && access?.canViewAllConnections && orgFeatureEnabled(orgContext, "onboardingImprovement") && (
+        <ConnectorRequestInbox key={`${orgContext.organization.id}:${orgContext.currentMember.id}`} context={orgContext} orgSlug={orgSlug} connections={connections.data ?? []} />
+      )}
+
       {connections.error ? (
         <p role="alert" className="border-y border-[var(--den-list-line)] py-4 text-[13px] text-[var(--ow-danger)]">
           {connections.error instanceof Error ? connections.error.message : "Connectors did not load."}
@@ -198,6 +208,7 @@ export function AdminConnectorsScreen() {
           ) : null}
         </>
       ) : null}
+      {writtenRules}
     </ItemPage>
   );
 }

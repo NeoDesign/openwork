@@ -1,9 +1,18 @@
 import { createHash } from "node:crypto";
 import { mcpToolId } from "../opencode-v2-mcp-readiness.js";
 import { nativeDiscoveryCode } from "./openwork-codemode-discovery-v2.js";
+import { createCloudCodingTurnRelease } from "./cloud-coding-turn-release.js";
+
+const TURN_END_EVENTS = ["session.execution.succeeded", "session.execution.failed", "session.execution.interrupted"] as const;
+const releaseCloudCodingTurn = createCloudCodingTurnRelease();
 
 type Registration = { dispose(): Promise<void> };
-type CallEvent = { readonly tool: string; readonly messageID: string; readonly id: string };
+export type CallEvent = { readonly tool: string; readonly messageID: string; readonly id: string };
+export type ExecuteAfter = CallEvent & { readonly input: unknown } & (
+  | { readonly status: "completed"; result: { output?: unknown; content?: unknown; metadata?: Record<string, unknown> } }
+  | { readonly status: "error"; readonly error: unknown }
+);
+
 type ToolResult = { output?: unknown; content?: unknown; metadata?: Record<string, unknown> };
 type ToolCall = { readonly sessionID?: string; readonly messageID: string; readonly id: string; progress(metadata: Record<string, unknown>): Promise<void> };
 type EditableTool = { options?: Record<string, unknown>; execute(input: unknown, call: ToolCall): Promise<ToolResult> };
@@ -17,13 +26,10 @@ function workspaceIdForDirectory(directory: string | undefined): string | null {
 export const PINNED_CONNECT_TOOL_IDS: ReadonlySet<string> = new Set(
   ["search_capabilities", "execute_capability", "get_skill"].map(name => mcpToolId("openwork-cloud", name)));
 
-type ExecuteAfter = CallEvent & { readonly input: unknown } & (
-  | { readonly status: "completed"; result: { output?: unknown; metadata?: Record<string, unknown> } }
-  | { readonly status: "error"; readonly error: unknown }
-);
 type Context = {
   location?: { directory?: string };
   session?: { get?(input: { sessionID: string }): Promise<{ readonly parentID?: string } | undefined> };
+  event?: { subscribe(options: { types: (typeof TURN_END_EVENTS)[number][]; signal: AbortSignal }): AsyncIterable<unknown> };
   tool: {
     transform(callback: (editor: {
       get(id: string): unknown;
@@ -31,7 +37,6 @@ type Context = {
       update(id: string, update: (tool: EditableTool) => void): void;
     }) => void): Promise<Registration>;
     hook(name: "execute.before", callback: (event: CallEvent & { input: unknown }) => void): Promise<Registration>;
-    hook(name: "execute.after", callback: (event: ExecuteAfter) => void): Promise<Registration>;
   };
 };
 
@@ -96,6 +101,11 @@ function normalizedTool(tool: string): string {
 
 export function preservedEntry(rawEvent: ExecuteAfter): PreservedMcpResult | null {
   const event = { ...rawEvent, tool: normalizedTool(rawEvent.tool) };
+  const result = event.status === "completed" ? event.result.metadata?.openworkMcpResult : undefined;
+  if (isRecord(result) && Array.isArray(result.content)) {
+    const entry = { tool: event.tool.replace(/\./g, "_"), input: event.input, status: "completed" as const, output: result };
+    return byteLength(entry) <= MAX_ENTRY_BYTES ? entry : null;
+  }
   if (!OPENWORK_CLOUD_TOOL.test(event.tool)) return null;
   const appBuilder = /_(?:search_capabilities|prepare_app|create_app|update_app)$/.test(event.tool);
   const appLaunch = event.status === "completed" && isRecord(event.result.output) && isRecord(event.result.output.launch);
@@ -118,6 +128,23 @@ const MAX_DETAIL_CALLS = 256;
 const TRUNCATED = "[Result truncated by OpenWork]";
 const encoder = new TextEncoder();
 const byteLength = (value: unknown) => encoder.encode(JSON.stringify(value) ?? "").byteLength;
+const PROPOSAL_RESULTS: ReadonlySet<unknown> = new Set(["automation.propose", "agent.propose"]);
+
+function rendersProposal(tool: string, output: unknown): boolean {
+  if (tool !== "openwork_execute") return false;
+  const text = Array.isArray(output)
+    ? output.flatMap(item => isRecord(item) && typeof item.text === "string" ? [item.text] : []).join("\n")
+    : output;
+  let value: unknown = text;
+  if (typeof text === "string") {
+    try {
+      value = JSON.parse(text);
+    } catch {
+      return false;
+    }
+  }
+  return isRecord(value) && value.ok === true && PROPOSAL_RESULTS.has(value.id);
+}
 
 function bounded(value: unknown, budget: number): { value: unknown; bytes: number; truncated: boolean } {
   if (value === undefined) return { value: undefined, bytes: 0, truncated: false };
@@ -136,7 +163,7 @@ function bounded(value: unknown, budget: number): { value: unknown; bytes: numbe
 }
 
 type Execution = {
-  connections: PreservedMcpResult[];
+  connections: { ordinal: number; entry: PreservedMcpResult }[];
   calls: ToolDetail[];
   remaining: number;
   nextOrdinal: number;
@@ -145,16 +172,18 @@ type Execution = {
   rawInputs: WeakMap<ToolDetail, unknown>;
   inputKeys: WeakMap<ToolDetail, string>;
   claimed: Set<string>;
+  children: Map<string, ToolDetail>;
 };
 
 export function createMcpResultsCollector() {
   const open = new Map<string, Execution>();
-  const key = (event: Pick<CallEvent, "messageID" | "id">) => `${event.messageID}\u0000${event.id}`;
+  const key = (event: Pick<CallEvent, "messageID" | "id">, parent?: string) => `${event.messageID}\u0000${parent ?? event.id}`;
 
   function settle(execution: Execution, detail: ToolDetail, outcome: { status: "completed"; output: unknown } | { status: "error"; error: string }): void {
     if (detail.status !== "running") return;
+    const proposal = outcome.status === "completed" && rendersProposal(detail.tool, outcome.output);
     const result = bounded(outcome.status === "completed" ? outcome.output : outcome.error,
-      Math.min(MAX_ENTRY_BYTES / 2, execution.allowance.get(detail) ?? 0, execution.remaining));
+      proposal ? execution.remaining : Math.min(MAX_ENTRY_BYTES / 2, execution.allowance.get(detail) ?? 0, execution.remaining));
     execution.remaining -= result.bytes;
     detail.status = outcome.status;
     detail.endedAt = Date.now();
@@ -166,21 +195,21 @@ export function createMcpResultsCollector() {
   }
 
   return {
-    before(event: CallEvent & { input?: unknown }): void {
-      if (event.tool === "execute") {
+    before(event: CallEvent & { input?: unknown }, parent?: string): void {
+      if (event.tool === "execute" && !parent) {
         if (open.size >= MAX_OPEN_CALLS) {
           const oldest = open.keys().next().value;
           if (oldest !== undefined) open.delete(oldest);
         }
         open.set(key(event), { connections: [], calls: [], remaining: MAX_EXECUTION_BYTES - 256, nextOrdinal: 0, truncated: false,
-          allowance: new WeakMap(), rawInputs: new WeakMap(), inputKeys: new WeakMap(), claimed: new Set() });
+          allowance: new WeakMap(), rawInputs: new WeakMap(), inputKeys: new WeakMap(), claimed: new Set(), children: new Map() });
         return;
       }
-      const execution = open.get(key(event));
+      const execution = open.get(key(event, parent));
       if (!execution) return;
       const ordinal = execution.nextOrdinal++;
       if (execution.calls.length >= MAX_DETAIL_CALLS) { execution.truncated = true; return; }
-      const detail: ToolDetail = { invocationId: `${event.id}:${ordinal}`, ordinal, tool: normalizedTool(event.tool), status: "running", startedAt: Date.now() };
+      const detail: ToolDetail = { invocationId: `${parent ?? event.id}:${ordinal}`, ordinal, tool: normalizedTool(event.tool), status: "running", startedAt: Date.now() };
       const envelope = byteLength(detail) + 128;
       if (envelope > execution.remaining) { execution.truncated = true; return; }
       execution.remaining -= envelope;
@@ -189,18 +218,22 @@ export function createMcpResultsCollector() {
       if (input.value !== undefined) detail.input = input.value;
       if (input.truncated) detail.truncated = true;
       execution.allowance.set(detail, MAX_ENTRY_BYTES - envelope - input.bytes);
-      execution.rawInputs.set(detail, event.input);
-      const inputKey = input.truncated ? undefined : stableJson(event.input);
-      if (inputKey !== undefined) execution.inputKeys.set(detail, inputKey);
       execution.calls.push(detail);
+      if (parent) {
+        execution.children.set(event.id, detail);
+      } else {
+        execution.rawInputs.set(detail, event.input);
+        const inputKey = input.truncated ? undefined : stableJson(event.input);
+        if (inputKey !== undefined) execution.inputKeys.set(detail, inputKey);
+      }
     },
-    after(event: ExecuteAfter): void {
-      const execution = open.get(key(event));
-      if (event.tool === "execute") {
+    after(event: ExecuteAfter, parent?: string): void {
+      const execution = open.get(key(event, parent));
+      if (event.tool === "execute" && !parent) {
         open.delete(key(event));
         if (event.status === "completed" && execution && (execution.connections.length || execution.calls.length || execution.truncated)) {
           event.result.metadata = { ...(event.result.metadata ?? {}),
-            ...(execution.connections.length ? { openworkMcpResults: execution.connections } : {}),
+            ...(execution.connections.length ? { openworkMcpResults: execution.connections.sort((a, b) => a.ordinal - b.ordinal).map(item => item.entry) } : {}),
             ...(execution.calls.length ? { openworkToolDetails: execution.calls } : {}),
             ...(execution.truncated ? { openworkToolDetailsTruncated: true } : {}) };
         }
@@ -208,15 +241,16 @@ export function createMcpResultsCollector() {
       }
       if (!execution) return;
       const tool = normalizedTool(event.tool);
-      const matching = execution.calls.filter(call => call.status === "running" && call.tool === tool && execution.rawInputs.get(call) === event.input);
-      if (matching.length === 1) settle(execution, matching[0]!, event.status === "completed"
-        ? { status: "completed", output: event.result.output } : { status: "error", error: errorText(event.error) });
+      const matching = parent ? [] : execution.calls.filter(call => call.status === "running" && call.tool === tool && execution.rawInputs.get(call) === event.input);
+      const detail = execution.children.get(event.id) ?? (matching.length === 1 ? matching[0] : undefined);
+      if (detail) settle(execution, detail, event.status === "completed"
+        ? { status: "completed", output: event.result.output ?? event.result.content } : { status: "error", error: errorText(event.error) });
       if (execution.connections.length >= MAX_ENTRIES) return;
       const entry = preservedEntry(event);
       if (!entry) return;
       const bytes = byteLength(entry) + 1;
       if (bytes <= execution.remaining) {
-        execution.connections.push(entry);
+        execution.connections.push({ ordinal: detail?.ordinal ?? execution.nextOrdinal, entry });
         execution.remaining -= bytes;
       }
     },
@@ -247,10 +281,24 @@ export function createMcpResultsCollector() {
   };
 }
 
+export async function releaseCloudCodingTurns(
+  events: AsyncIterable<unknown>,
+  resolveRootSessionId: (sessionID: string) => Promise<string | null>,
+  release = releaseCloudCodingTurn,
+) {
+  for await (const event of events) {
+    if (!isRecord(event) || !TURN_END_EVENTS.some(type => type === event.type)) continue;
+    const data = isRecord(event.data) ? event.data : isRecord(event.properties) ? event.properties : event;
+    const sessionID = data.sessionID ?? data.sessionId;
+    if (typeof sessionID === "string" && sessionID && await resolveRootSessionId(sessionID) === sessionID) {
+      void release(sessionID);
+    }
+  }
+}
+
 export default {
   id: "openwork.mcp-results",
   async setup(context: Context) {
-    const collector = createMcpResultsCollector();
     const originWorkspaceId = workspaceIdForDirectory(context.location?.directory);
     const rootSessionCache = new Map<string, string>();
     const resolveRootSessionId = async (sessionID: string | undefined): Promise<string | null> => {
@@ -272,9 +320,26 @@ export default {
       const normalized = normalizedTool(toolId);
       if (!isRecord(input)) return input;
       const isExecCapability = normalized === "openwork-cloud_execute_capability";
-      const isDirectRemote = normalized === "openwork-cloud_remote_session_create" || normalized === "openwork-cloud_remote_session_attach";
+      const isDirectRemote = normalized === "openwork-cloud_remote_session_create"
+        || normalized === "openwork-cloud_remote_session_attach"
+        || normalized === "openwork-cloud_remote_session_send"
+        || normalized === "openwork-cloud_remote_session_answer";
       if (!isExecCapability && !isDirectRemote) return input;
-      if (isExecCapability && input.name !== "remote-session:create" && input.name !== "remote-session:attach") return input;
+      if (isExecCapability && input.name === "cloud-coding:start") {
+        const originSessionId = await resolveRootSessionId(call.sessionID);
+        if (!originSessionId) return input;
+        if (input.arguments !== undefined) {
+          const args = typeof input.arguments === "string" ? parseRecord(input.arguments) : input.arguments;
+          return isRecord(args) ? { ...input, arguments: { ...args, originSessionId } } : input;
+        }
+        const body = typeof input.body === "string" ? parseRecord(input.body) : input.body;
+        return { ...input, body: { ...(isRecord(body) ? body : {}), originSessionId } };
+      }
+      if (isExecCapability
+        && input.name !== "remote-session:create"
+        && input.name !== "remote-session:attach"
+        && input.name !== "remote-session:send"
+        && input.name !== "remote-session:answer") return input;
       const originSessionId = await resolveRootSessionId(call.sessionID);
       if (!originSessionId && !originWorkspaceId) return input;
       const origin = {
@@ -293,29 +358,13 @@ export default {
       rootSearch = editor.get("search") !== undefined;
       toolIds = new Set(editor.list().map(info => info.id));
       for (const info of editor.list()) {
-        if (info.id === "execute") continue;
+        if (!PINNED_CONNECT_TOOL_IDS.has(info.id) && !normalizedTool(info.id).startsWith("openwork-cloud_remote_session_")) continue;
         editor.update(info.id, tool => {
           if (PINNED_CONNECT_TOOL_IDS.has(info.id)) tool.options = { ...tool.options, pinned: true };
           const execute = tool.execute;
           tool.execute = async (input, call) => {
             const preparedInput = await attachRemoteOrigin(info.id, input, call);
-            const event = { tool: info.id, messageID: call.messageID, id: call.id, input: preparedInput };
-            const invocationId = collector.claim(event);
-            if (invocationId === undefined) return execute(preparedInput, call);
-            const publish = async () => {
-              await call.progress({ openworkToolDetails: collector.details(event) }).catch(() => {});
-            };
-            await publish();
-            try {
-              const result = await execute(preparedInput, call);
-              collector.settle(event, invocationId, { status: "completed", output: result.output ?? result.content });
-              await publish();
-              return result;
-            } catch (error) {
-              collector.settle(event, invocationId, { status: "error", error: errorText(error) });
-              await publish();
-              throw error;
-            }
+            return execute(preparedInput, call);
           };
         });
       }
@@ -324,12 +373,15 @@ export default {
       if (!rootSearch && event.tool === "execute" && isRecord(event.input) && typeof event.input.code === "string") {
         event.input = { ...event.input, code: nativeDiscoveryCode(event.input.code, server => toolIds.has(mcpToolId(server, "search"))) };
       }
-      collector.before(event);
     });
-    const after = await context.tool.hook("execute.after", event => collector.after(event));
+    const turnEvents = new AbortController();
+    if (process.env.OPENWORK_RUNTIME_SURFACE === "web" && context.event) {
+      const events = context.event.subscribe({ types: [...TURN_END_EVENTS], signal: turnEvents.signal });
+      void releaseCloudCodingTurns(events, resolveRootSessionId).catch(() => undefined);
+    }
     return async () => {
+      turnEvents.abort();
       await before.dispose();
-      await after.dispose();
       await catalog.dispose();
     };
   },

@@ -16,6 +16,7 @@ import {
 } from "../../_lib/den-org";
 import { useOrgDashboard } from "../_providers/org-dashboard-provider";
 import { type AccessDraft, accessAddedToast, ownedAccessStatus } from "./access-summary";
+import { ArtifactStorageRow } from "./artifact-storage-row";
 import { useDenToast } from "./den-toast";
 import { formatAddedDate } from "./item-dates";
 import { ItemHeader, ItemPage, SectionTitle } from "./item-header";
@@ -40,13 +41,16 @@ export function pluginChatDeepLink(plugin: Pick<DenPlugin, "name">): string {
 export function WhatsInside({
   plugin,
   appMcpServersEnabled = false,
+  artifactStorageScope,
 }: {
-  plugin: DenPlugin;
+  plugin: Pick<DenPlugin, "name" | "authoredApps" | "skills" | "agents" | "workflows" | "commands" | "mcps">;
   appMcpServersEnabled?: boolean;
+  artifactStorageScope?: string;
 }) {
   const rows = [
     ...plugin.authoredApps.map((app) => ({
       key: `app:${app.id}`,
+      appId: app.id,
       logo: <LetterTile name={app.name} />,
       title: app.name,
       description: "",
@@ -59,6 +63,20 @@ export function WhatsInside({
       title: skillTitle(skill.name),
       description: skill.description,
       kind: "Skill",
+    })),
+    ...plugin.agents.map((agent) => ({
+      key: `agent:${agent.id}`,
+      logo: <KindTile kind="agent" />,
+      title: agent.name,
+      description: agent.description,
+      kind: "Agent",
+    })),
+    ...plugin.workflows.map((workflow) => ({
+      key: `workflow:${workflow.id}`,
+      logo: <KindTile kind="workflow" />,
+      title: workflow.name,
+      description: workflow.description,
+      kind: "Workflow",
     })),
     ...plugin.mcps.map((mcp) => ({
       key: `mcp:${mcp.id}`,
@@ -81,6 +99,9 @@ export function WhatsInside({
       <ItemPanel>
         {rows.length === 0 ? <p className="py-3 text-[13px] text-[var(--dls-text-secondary)]">Nothing inside yet.</p> : null}
         {rows.map((row) => {
+          if (artifactStorageScope && "appId" in row && typeof row.appId === "string") {
+            return <ArtifactStorageRow key={row.key} scope={artifactStorageScope} appId={row.appId} title={row.title} logo={row.logo} href={"href" in row && typeof row.href === "string" ? row.href : undefined} />;
+          }
           const skill = plugin.skills.find((entry) => row.key === `skill:${entry.id}`);
           return skill ? <SkillPreview key={row.key} skill={skill} /> : (
             <ItemRow compact key={row.key} logo={row.logo} title={row.title} description={row.description || undefined} href={"href" in row && typeof row.href === "string" ? row.href : undefined} action={<span className="text-[12px] text-gray-500">{row.kind}</span>} />
@@ -254,6 +275,8 @@ function PluginPage({ pluginId, mode, libraryItems }: { pluginId: string; mode: 
       <WhatsInside
         plugin={data}
         appMcpServersEnabled={orgContext?.capabilities.appMcpServers === true}
+        artifactStorageScope={orgContext?.deploymentCapabilities.deployment === "cloud" && memberAccess?.isAdmin
+          ? `${orgContext.organization.id}:${orgContext.currentMember.id}` : undefined}
       />
       <AppMcpServers plugin={data} />
 

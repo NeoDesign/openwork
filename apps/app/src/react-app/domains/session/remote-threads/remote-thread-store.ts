@@ -1,10 +1,13 @@
-import { useEffect, useRef, useSyncExternalStore } from "react"
+import { useEffect, useLayoutEffect, useRef, useSyncExternalStore } from "react"
 import { denSettingsChangedEvent } from "@/app/lib/den-session-events"
+import { getVerifiedDenIdentity, subscribeVerifiedDenIdentity } from "@/react-app/kernel/den-auth-context"
 import type { DynamicToolUIPart } from "ai"
 import { create } from "zustand"
+import { useShallow } from "zustand/react/shallow"
 import {
   REMOTE_SESSION_STATUS_THREADS_MAX,
   REMOTE_SESSION_STATUS_WAIT_MAX_MS,
+  type RemoteSessionAnswerInput,
   type RemoteSessionStatusResult,
   type RemoteSessionThreadStatus,
 } from "@openwork/types/automations"
@@ -19,7 +22,9 @@ import {
   type RemoteThreadStart,
   type RemoteTranscriptPage,
 } from "@/lib/remote-session-thread"
+import type { RemoteAnswerFailure } from "@/lib/remote-session-answers"
 import { remoteThreadFollowUpsInPart } from "@/lib/remote-thread-starts"
+import { clearCloudChats } from "./cloud-chat-snapshots"
 import { clearRemoteHelperOrigins } from "./remote-helper-navigation"
 import { clearRemoteDraftMessageIds } from "./remote-draft-message-id"
 
@@ -35,13 +40,44 @@ const REVIVE_WINDOW_MS = 2 * 60_000
 
 export type RemoteThreadOwner = { workspaceId: string; sessionId: string }
 
+const ANSWER_GRACE_MS = 15_000
+
+const cloudViewWatches = new Map<string, { organizationId: string; viewers: number; stop: () => void }>()
+let cloudWatchGeneration = 0
+
+function shareCloudView(key: string, organizationId: string, watch: () => () => void) {
+  const existing = cloudViewWatches.get(key)
+  const shared = existing?.organizationId === organizationId ? existing : { organizationId, viewers: 0, stop: watch() }
+  cloudViewWatches.set(key, shared)
+  shared.viewers++
+  let released = false
+  return () => {
+    if (released || cloudViewWatches.get(key) !== shared) return
+    released = true
+    if (--shared.viewers > 0) return
+    cloudViewWatches.delete(key)
+    shared.stop()
+  }
+}
+
+export type RemoteAnswerAttempt = {
+  answer: RemoteSessionAnswerInput
+  phase: "sending" | "sent" | "failed"
+  failure: RemoteAnswerFailure | null
+  startedAt: number
+  settledAt: number | null
+  expired?: boolean
+}
+
 export type RemoteThreadEntry = {
+  answerAttempt?: RemoteAnswerAttempt
   start: RemoteThreadStart
   organizationId: string
   version: string | null
   status: RemoteSessionThreadStatus | null
   stale: boolean
   checkedAt: number | null
+  lastAttemptedAt?: number
   activeSince: number | null
   firstSeenAt: number
   followedUpAt: number | null
@@ -50,6 +86,7 @@ export type RemoteThreadEntry = {
   owners: Record<string, RemoteThreadOwner>
   viewers: number
   lastViewedAt: number
+  streamCovered?: boolean
   tailUpdatedAt?: number | null
 }
 
@@ -64,11 +101,23 @@ type RemoteThreadState = {
   applyBoundSessions: (
     organizationId: string,
     sessions: readonly BoundRemoteSession[],
-    options?: { replace?: boolean; tails?: Readonly<Record<string, unknown>>; checkedAt?: number },
+    options?: { replace?: boolean; fromStream?: boolean; tails?: Readonly<Record<string, unknown>>; checkedAt?: number },
   ) => void
-  setTail: (threadKey: string, page: RemoteTranscriptPage) => void
-  markStale: (keys: readonly string[]) => void
+  setTail: (threadKey: string, page: RemoteTranscriptPage, updatedAt?: number) => void
+  markStale: (keys: readonly string[], attemptedAt?: number) => void
   clearAll: () => void
+}
+
+function retainedAnswer(status: RemoteSessionThreadStatus, attempt?: RemoteAnswerAttempt) {
+  return attempt && status.state === "waiting" && status.pending?.requestId === attempt.answer.requestId ? attempt : undefined
+}
+
+export function optimisticRemoteAnswer(entry: RemoteThreadEntry, now: number) {
+  const attempt = entry.answerAttempt
+  if (!attempt || entry.status?.state !== "waiting") return null
+  if (entry.status.pending && entry.status.pending.requestId !== attempt.answer.requestId) return null
+  return attempt.phase === "sending" || (attempt.phase === "sent" && !attempt.expired && attempt.settledAt !== null && now - attempt.settledAt < ANSWER_GRACE_MS)
+    ? attempt.answer : null
 }
 
 function settled(entry: RemoteThreadEntry) {
@@ -79,12 +128,16 @@ export function remoteThreadAwaitingFollowUp(entry: RemoteThreadEntry, now: numb
   return settled(entry) && entry.followedUpAt !== null && now - entry.followedUpAt < FOLLOW_UP_GRACE_MS
 }
 
+function remoteThreadPollingDeadline(entry: RemoteThreadEntry) {
+  return Math.min(entry.lastViewedAt + LINGER_MS, (entry.activeSince ?? entry.firstSeenAt) + FOLLOW_MAX_MS)
+}
+
 export function remoteThreadNeedsStatus(entry: RemoteThreadEntry, organizationId: string, now: number): boolean {
   if (entry.organizationId !== organizationId) return false
-  if (entry.viewers === 0 && now - entry.lastViewedAt > LINGER_MS) return false
-  if (entry.viewers === 0 && now - (entry.activeSince ?? entry.firstSeenAt) > FOLLOW_MAX_MS) return false
+  if (entry.start.cloudChat && (entry.viewers === 0 || !("sessionId" in entry.start.ref))) return false
+  if (entry.viewers === 0 && now >= remoteThreadPollingDeadline(entry)) return false
   if (!entry.status || entry.stale) return true
-  if (entry.viewers > 0 && entry.version === null) return true
+  if (entry.viewers > 0 && (entry.version === null || (entry.start.cloudChat && entry.status.state === "idle"))) return true
   if (!settled(entry)) return true
   return entry.followedUpAt !== null && now - entry.followedUpAt < FOLLOW_UP_GRACE_MS
 }
@@ -122,14 +175,18 @@ function boundToEntry(
   const newTurn = session.status.state !== "idle" && session.status.state !== "error"
     || (sameOrg && existing.followUpVersion !== null && session.status.version !== existing.followUpVersion)
   const followedUpAt = sameOrg && existing.followedUpAt !== null && !newTurn ? existing.followedUpAt : null
+  const activeSince = followedUpAt !== null && existing?.activeSince != null
+    ? Math.max(session.activeSince, existing.activeSince)
+    : session.activeSince
   return {
     start: sameOrg ? mergeRemoteThreadStart(existing.start, start) : start,
     organizationId,
     version: session.status.version,
     status: session.status,
+    answerAttempt: retainedAnswer(session.status, sameOrg ? existing.answerAttempt : undefined),
     stale: false,
     checkedAt,
-    activeSince: session.activeSince,
+    activeSince,
     firstSeenAt: sameOrg ? existing.firstSeenAt : checkedAt,
     followedUpAt,
     followUpVersion: sameOrg ? existing.followUpVersion : null,
@@ -146,10 +203,28 @@ export const useRemoteThreadStore = create<RemoteThreadState>()((set, get) => ({
   tailsByKey: {},
   liveHydratedOrgId: null,
   clearAll: () => {
+    clearCloudChats()
+    cloudWatchGeneration++
+    cloudViewWatches.clear()
+    cloudStatus.inflight?.controller.abort()
+    cloudStatus.wake?.()
     set({ threads: {}, tailsByKey: {}, liveHydratedOrgId: null })
   },
-  setTail: (threadKey, page) => {
-    set((state) => ({ tailsByKey: { ...state.tailsByKey, [threadKey]: page } }))
+  setTail: (threadKey, page, updatedAt) => {
+    set((state) => {
+      const existing = state.threads[threadKey]
+      return {
+        tailsByKey: { ...state.tailsByKey, [threadKey]: page },
+        ...(existing && typeof updatedAt === "number"
+          ? {
+              threads: {
+                ...state.threads,
+                [threadKey]: { ...existing, tailUpdatedAt: Math.max(existing.tailUpdatedAt ?? 0, updatedAt) },
+              },
+            }
+          : {}),
+      }
+    })
   },
   applyBoundSessions: (organizationId, sessions, options = {}) => {
     const checkedAt = options.checkedAt ?? Date.now()
@@ -157,16 +232,22 @@ export const useRemoteThreadStore = create<RemoteThreadState>()((set, get) => ({
       const threads = options.replace ? {} : { ...state.threads }
       if (options.replace) {
         for (const [key, entry] of Object.entries(state.threads)) {
-          if (entry.organizationId === organizationId && entry.viewers > 0) threads[key] = entry
+          if (entry.organizationId === organizationId && entry.viewers > 0) threads[key] = { ...entry, streamCovered: false }
         }
       }
       for (const session of sessions) {
-        threads[session.threadKey] = boundToEntry(organizationId, session, state.threads[session.threadKey], checkedAt)
+        const previous = state.threads[session.threadKey]
+        if (previous?.organizationId === organizationId && previous.start.cloudChat) continue
+        threads[session.threadKey] = {
+          ...boundToEntry(organizationId, session, previous, checkedAt),
+          streamCovered: options.fromStream || options.replace || (previous?.organizationId === organizationId && previous.streamCovered),
+        }
       }
       let tailsByKey = state.tailsByKey
       if (options.tails) {
         let copied = false
         for (const [threadKey, rawTail] of Object.entries(options.tails)) {
+          if (threads[threadKey]?.start.cloudChat) continue
           const parsed = parseRemoteRead(rawTail)
           if (parsed.kind !== "page") continue
           if (!copied) {
@@ -182,14 +263,19 @@ export const useRemoteThreadStore = create<RemoteThreadState>()((set, get) => ({
         liveHydratedOrgId: options.replace ? organizationId : state.liveHydratedOrgId ?? organizationId,
       }
     })
+    if (liveSyncEnabled) kickStatus(legacyStatus)
   },
   watch: (start, input) => {
-    const owner = input.owner && input.owner.workspaceId && input.owner.sessionId ? input.owner : null
+    const owner = input.owner?.sessionId ? input.owner : null
     const ownerKey = owner ? `${owner.workspaceId}:${owner.sessionId}` : null
     const now = Date.now()
+    const generation = cloudWatchGeneration
+    let openedCloudView = false
     set((state) => {
       const current = state.threads[start.key]
       const sameOrg = current && current.organizationId === input.organizationId
+        && (!start.cloudChat || current.start.cloudChat)
+      openedCloudView = start.cloudChat === true && (!sameOrg || current.viewers === 0)
       const owners = sameOrg
         ? owner && ownerKey ? { ...current.owners, [ownerKey]: owner } : current.owners
         : owner && ownerKey ? { [ownerKey]: owner } : {}
@@ -200,6 +286,7 @@ export const useRemoteThreadStore = create<RemoteThreadState>()((set, get) => ({
             activeSince: input.startedAt !== null && (current.activeSince === null || input.startedAt > current.activeSince)
               ? input.startedAt
               : current.activeSince,
+            ...(openedCloudView ? { version: null } : {}),
             viewers: current.viewers + 1,
             lastViewedAt: now,
             owners,
@@ -222,23 +309,43 @@ export const useRemoteThreadStore = create<RemoteThreadState>()((set, get) => ({
           }
       return { threads: { ...state.threads, [start.key]: entry } }
     })
-    if (!liveSyncEnabled) kick()
+    if (start.cloudChat) {
+      if (legacyStatus.inflight?.keys.has(start.key)) legacyStatus.inflight.controller.abort()
+      if (openedCloudView) {
+        if (cloudStatus.inflight?.keys.has(start.key)) cloudStatus.inflight.controller.abort()
+        scheduleCloudStatusCheck(true)
+      }
+    } else {
+      scheduleStatusCheck()
+    }
+    let released = false
     return () => {
+      let closedCloudView = false
       set((state) => {
         const current = state.threads[start.key]
         if (!current) return state
-        return { threads: { ...state.threads, [start.key]: { ...current, viewers: Math.max(0, current.viewers - 1), lastViewedAt: Date.now() } } }
+        if (start.cloudChat && (released || generation !== cloudWatchGeneration || !current.start.cloudChat || current.organizationId !== input.organizationId)) return state
+        released = true
+        const viewers = Math.max(0, current.viewers - 1)
+        closedCloudView = start.cloudChat === true && viewers === 0
+        const next = { ...current, viewers, lastViewedAt: Date.now() }
+        if (closedCloudView && next.status?.state === "waiting") {
+          next.status = null
+          next.answerAttempt = undefined
+        }
+        return { threads: { ...state.threads, [start.key]: next } }
       })
+      if (closedCloudView) scheduleCloudStatusCheck()
     }
   },
   followedUp: (key) => {
+    const entry = get().threads[key]
+    if (!entry) return
     const now = Date.now()
-    set((state) => {
-      const current = state.threads[key]
-      if (!current) return state
-      return { threads: { ...state.threads, [key]: { ...current, followedUpAt: now, followUpVersion: current.version, activeSince: now } } }
-    })
-    if (!liveSyncEnabled) kick(true)
+    set((state) => ({
+      threads: { ...state.threads, [key]: { ...entry, followedUpAt: now, followUpVersion: entry.version, activeSince: now } },
+    }))
+    kickStatus(entry.start.cloudChat ? cloudStatus : legacyStatus, true)
   },
   revive: (followUp) => {
     const sentAt = followUp.sentAt
@@ -259,9 +366,9 @@ export const useRemoteThreadStore = create<RemoteThreadState>()((set, get) => ({
       for (const thread of result.threads) {
         const key = byRef.get(thread.ref)
         const current = key ? threads[key] : undefined
-        if (!key || !current) continue
+        if (!key || !current || (current.start.cloudChat ? current.viewers === 0 : liveSyncEnabled && current.streamCovered)) continue
         if (!thread.changed) {
-          threads[key] = { ...current, version: thread.version, stale: thread.stale === true, checkedAt: thread.stale ? current.checkedAt : checkedAt }
+          threads[key] = { ...current, version: thread.version, stale: thread.stale === true, lastAttemptedAt: checkedAt, checkedAt: thread.stale ? current.checkedAt : checkedAt }
           continue
         }
         const newTurn = thread.state !== "idle" && thread.state !== "error"
@@ -274,33 +381,94 @@ export const useRemoteThreadStore = create<RemoteThreadState>()((set, get) => ({
           computerId: thread.computerId ?? current.start.computerId,
           title: thread.title && thread.title !== "Remote session" ? thread.title : current.start.title,
         }
-        threads[key] = { ...current, start: enrichedStart, version: thread.version, status: thread, stale: false, checkedAt, followedUpAt }
+        threads[key] = {
+          ...current, start: enrichedStart, version: thread.version, status: thread, stale: false, checkedAt, followedUpAt,
+          answerAttempt: retainedAnswer(thread, current.answerAttempt),
+        }
       }
       return { threads }
     })
   },
-  markStale: (keys) => {
+  markStale: (keys, attemptedAt) => {
     set((state) => {
       const threads = { ...state.threads }
       for (const key of keys) {
         const current = threads[key]
-        if (current) threads[key] = { ...current, stale: true }
+        if (current) threads[key] = { ...current, stale: true, lastAttemptedAt: attemptedAt ?? current.lastAttemptedAt }
       }
       return { threads }
     })
   },
 }))
 
+export function beginRemoteAnswer(entry: RemoteThreadEntry, answer: RemoteSessionAnswerInput): RemoteAnswerAttempt | null {
+  const key = entry.start.key
+  const { threads } = useRemoteThreadStore.getState()
+  const current = threads[key]
+  if (!current || current.organizationId !== entry.organizationId || current.status?.state !== "waiting") return null
+  if (current.status.pending && current.status.pending.requestId !== answer.requestId) return null
+  const previous = current.answerAttempt
+  if (previous?.answer.requestId === answer.requestId && !previous.failure?.retryable) return null
+  const attempt: RemoteAnswerAttempt = { answer, phase: "sending", failure: null, startedAt: Date.now(), settledAt: null }
+  useRemoteThreadStore.setState({ threads: { ...threads, [key]: { ...current, answerAttempt: attempt } } })
+  return attempt
+}
+
+export function settleRemoteAnswer(key: string, sending: RemoteAnswerAttempt, failure: RemoteAnswerFailure | null) {
+  const { threads } = useRemoteThreadStore.getState()
+  const entry = threads[key]
+  if (entry?.answerAttempt !== sending) return false
+  const attempt: RemoteAnswerAttempt = { ...sending, phase: failure ? "failed" : "sent", failure, settledAt: Date.now() }
+  useRemoteThreadStore.setState({ threads: { ...threads, [key]: { ...entry, answerAttempt: attempt } } })
+  if (!failure) {
+    setTimeout(() => {
+      const { threads } = useRemoteThreadStore.getState()
+      const current = threads[key]
+      if (current?.answerAttempt === attempt) {
+        useRemoteThreadStore.setState({ threads: { ...threads, [key]: { ...current, answerAttempt: { ...attempt, expired: true } } } })
+      }
+    }, ANSWER_GRACE_MS)
+  }
+  return true
+}
+
+export function refreshRemoteThreadStatus(key: string) {
+  const { threads } = useRemoteThreadStore.getState()
+  const entry = threads[key]
+  if (!entry) return
+  if (liveSyncEnabled && entry.streamCovered && !entry.start.cloudChat) {
+    kickStream(true)
+    return
+  }
+  useRemoteThreadStore.setState({ threads: { ...threads, [key]: { ...entry, version: null } } })
+  const poller = entry.start.cloudChat ? cloudStatus : legacyStatus
+  poller.inflight?.controller.abort()
+  kickStatus(poller, true)
+}
+
 let liveSyncEnabled = false
 let streamRunning = false
 let streamController: AbortController | null = null
 let streamWake: (() => void) | null = null
 
-let loopRunning = false
-let inflight: { controller: AbortController; keys: ReadonlySet<string> } | null = null
-let lastKeys: ReadonlySet<string> = new Set()
-let wake: (() => void) | null = null
+type StatusPoller = {
+  kind: "cloud" | "legacy"
+  running: boolean
+  inflight?: { controller: AbortController; keys: ReadonlySet<string> }
+  wake?: () => void
+}
+
+const cloudStatus: StatusPoller = { kind: "cloud", running: false }
+const legacyStatus: StatusPoller = { kind: "legacy", running: false }
+
 let listening = false
+
+function abortStatusChecks() {
+  cloudStatus.inflight?.controller.abort()
+  legacyStatus.inflight?.controller.abort()
+  cloudStatus.wake?.()
+  legacyStatus.wake?.()
+}
 
 function refId(key: string) {
   return key.slice(key.indexOf(":") + 1)
@@ -329,34 +497,43 @@ function canCall() {
   return typeof navigator === "undefined" || navigator.onLine !== false
 }
 
+function lastStatusAttempt(entry: RemoteThreadEntry): number {
+  return Math.max(entry.lastAttemptedAt ?? 0, entry.checkedAt ?? 0)
+}
+
 export function selectRemoteThreadKeysToCheck(
   threads: Readonly<Record<string, RemoteThreadEntry>>,
   organizationId: string,
   now: number,
+  liveSync = false,
+  kind?: StatusPoller["kind"],
 ): string[] {
   return Object.values(threads)
+    .filter(entry => !kind || (kind === "cloud") === Boolean(entry.start.cloudChat))
+    .filter(entry => entry.start.cloudChat || !liveSync || (entry.viewers > 0 && !entry.streamCovered))
     .filter((entry) => remoteThreadNeedsStatus(entry, organizationId, now))
     .sort((left, right) => Number(right.viewers > 0) - Number(left.viewers > 0)
-      || Number(left.checkedAt !== null) - Number(right.checkedAt !== null)
-      || (left.checkedAt ?? 0) - (right.checkedAt ?? 0)
+      || lastStatusAttempt(left) - lastStatusAttempt(right)
       || (right.activeSince ?? right.firstSeenAt) - (left.activeSince ?? left.firstSeenAt))
     .slice(0, REMOTE_SESSION_STATUS_THREADS_MAX)
     .map((entry) => entry.start.key)
 }
 
-function keysToCheck(organizationId: string, now: number): string[] {
-  return selectRemoteThreadKeysToCheck(useRemoteThreadStore.getState().threads, organizationId, now)
+function keysToCheck(poller: StatusPoller, organizationId: string, now: number): string[] {
+  const state = useRemoteThreadStore.getState()
+  if (poller.kind === "legacy" && liveSyncEnabled && state.liveHydratedOrgId !== organizationId) return []
+  return selectRemoteThreadKeysToCheck(state.threads, organizationId, now, liveSyncEnabled, poller.kind)
 }
 
-function pause(ms: number) {
+function pause(poller: StatusPoller, ms: number) {
   return new Promise<void>((resolve) => {
     const timer = setTimeout(done, ms)
     function done() {
       clearTimeout(timer)
-      if (wake === done) wake = null
+      if (poller.wake === done) poller.wake = undefined
       resolve()
     }
-    wake = done
+    poller.wake = done
   })
 }
 
@@ -382,13 +559,14 @@ export function setRemoteSessionLiveSync(enabled: boolean) {
   if (liveSyncEnabled === enabled) return
   liveSyncEnabled = enabled
   queueMicrotask(() => {
+    scheduleRemoteWorkExpiry()
     if (liveSyncEnabled) {
-      inflight?.controller.abort()
+      legacyStatus.inflight?.controller.abort()
       kickStream(true)
     } else {
       streamController?.abort()
       streamWake?.()
-      kick(true)
+      kickStatus(legacyStatus, true)
     }
   })
 }
@@ -402,6 +580,7 @@ export async function fetchBoundRemoteSessions(parentSessionId?: string): Promis
       ...(parentSessionId ? { parentSessionId } : {}),
       limit: 50,
     })
+    if (!liveSyncEnabled || activeOrganization() !== context.organizationId) return
     useRemoteThreadStore.getState().applyBoundSessions(context.organizationId, sessions, {
       replace: !parentSessionId,
     })
@@ -410,7 +589,7 @@ export async function fetchBoundRemoteSessions(parentSessionId?: string): Promis
 }
 
 export async function fetchRemoteSessionTail(threadKey: string, signal?: AbortSignal): Promise<RemoteTranscriptPage | null> {
-  if (!liveSyncEnabled) return null
+  if (!liveSyncEnabled || useRemoteThreadStore.getState().threads[threadKey]?.start.cloudChat) return null
   const context = denContext()
   if (!context) return null
   try {
@@ -418,7 +597,7 @@ export async function fetchRemoteSessionTail(threadKey: string, signal?: AbortSi
     if (!response.tail) return null
     const parsed = parseRemoteRead(response.tail)
     if (parsed.kind !== "page") return null
-    useRemoteThreadStore.getState().setTail(threadKey, parsed.page)
+    useRemoteThreadStore.getState().setTail(threadKey, parsed.page, response.updatedAt ?? undefined)
     return parsed.page
   } catch {
     return null
@@ -451,7 +630,7 @@ async function followStream() {
           },
           onUpdate: (event) => {
             failures = 0
-            useRemoteThreadStore.getState().applyBoundSessions(context.organizationId, event.sessions, { tails: event.tails })
+            useRemoteThreadStore.getState().applyBoundSessions(context.organizationId, event.sessions, { fromStream: true, tails: event.tails })
           },
         })
       } catch (error) {
@@ -460,8 +639,11 @@ async function followStream() {
           return
         }
         failures += 1
-        const keys = Object.keys(useRemoteThreadStore.getState().threads)
-        if (keys.length > 0) useRemoteThreadStore.getState().markStale(keys)
+        const state = useRemoteThreadStore.getState()
+        const keys = Object.values(state.threads)
+          .filter(entry => entry.organizationId === context.organizationId && !entry.start.cloudChat)
+          .map(entry => entry.start.key)
+        if (keys.length > 0) state.markStale(keys)
       } finally {
         if (streamController === controller) streamController = null
       }
@@ -476,13 +658,21 @@ async function followStream() {
 function listen() {
   if (listening || typeof window === "undefined") return
   listening = true
+  let identity = getVerifiedDenIdentity()
+  subscribeVerifiedDenIdentity(() => {
+    const previous = identity
+    identity = getVerifiedDenIdentity()
+    if (!previous || previous === identity) return
+    abortStatusChecks()
+    streamController?.abort()
+    useRemoteThreadStore.getState().clearAll()
+  })
   const onChange = () => {
     if (!canCall()) {
-      inflight?.controller.abort()
+      abortStatusChecks()
       streamController?.abort()
-    } else if (liveSyncEnabled) {
-      kickStream(true)
     } else {
+      if (liveSyncEnabled) kickStream(true)
       kick(true)
     }
   }
@@ -490,79 +680,115 @@ function listen() {
   window.addEventListener("online", onChange)
   window.addEventListener("offline", onChange)
   window.addEventListener(denSettingsChangedEvent, () => {
+    abortStatusChecks()
     if (!readDenSettings().authToken?.trim()) {
-      inflight?.controller.abort()
       streamController?.abort()
       clearPersistedRemoteThreads()
       return
     }
-    inflight?.controller.abort()
     if (liveSyncEnabled) kickStream(true)
-    else kick(true)
+    kick(true)
   })
 }
 
 listen()
 
-function kick(now = false) {
-  listen()
-  if (liveSyncEnabled) return
-  const context = denContext()
-  const keys = context ? keysToCheck(context.organizationId, Date.now()) : []
-  const added = keys.some((key) => !lastKeys.has(key))
-  if (added && inflight) inflight.controller.abort()
-  if (added || now) wake?.()
-  if (!loopRunning) void follow()
+let statusCheckScheduled = false
+let cloudStatusCheckScheduled = false
+let cloudStatusCheckImmediate = false
+
+function scheduleCloudStatusCheck(now = false) {
+  cloudStatusCheckImmediate ||= now
+  if (cloudStatusCheckScheduled) return
+  cloudStatusCheckScheduled = true
+  queueMicrotask(() => {
+    cloudStatusCheckScheduled = false
+    const immediate = cloudStatusCheckImmediate
+    cloudStatusCheckImmediate = false
+    kickStatus(cloudStatus, immediate)
+  })
 }
 
-async function follow() {
-  loopRunning = true
+function scheduleStatusCheck() {
+  if (statusCheckScheduled) return
+  statusCheckScheduled = true
+  queueMicrotask(() => {
+    statusCheckScheduled = false
+    kick()
+  })
+}
+
+function kick(now = false) {
+  kickStatus(cloudStatus, now)
+  kickStatus(legacyStatus, now)
+}
+
+function kickStatus(poller: StatusPoller, now = false) {
+  listen()
+  const organizationId = activeOrganization()
+  const keys = organizationId ? keysToCheck(poller, organizationId, Date.now()) : []
+  const inflight = poller.inflight
+  if (keys.length === 0) {
+    inflight?.controller.abort()
+    poller.wake?.()
+    return
+  }
+  const added = inflight && keys.some((key) => !inflight.keys.has(key))
+  if (added && !poller.wake) inflight.controller.abort()
+  if (added || now) poller.wake?.()
+  if (!poller.running) void follow(poller)
+}
+
+async function follow(poller: StatusPoller) {
+  poller.running = true
   let failures = 0
   try {
     for (;;) {
-      if (liveSyncEnabled) return
       const context = denContext()
       if (!context) return
-      const keys = keysToCheck(context.organizationId, Date.now())
+      const keys = keysToCheck(poller, context.organizationId, Date.now())
       if (keys.length === 0) return
       if (!canCall()) return
       const threads = useRemoteThreadStore.getState().threads
       const firstLook = keys.some((key) => threads[key]?.version === null || threads[key]?.stale)
       const waitMs = firstLook ? 0 : WAIT_MS
       const controller = new AbortController()
-      lastKeys = new Set(keys)
-      inflight = { controller, keys: lastKeys }
+      poller.inflight = { controller, keys: new Set(keys) }
       const calledAt = Date.now()
       try {
         const result = await context.client.getRemoteSessionStatus(context.organizationId, {
+          ...(poller.kind === "cloud" ? { cloudChat: true } : {}),
           threads: keys.map((key) => {
             const entry = threads[key]
-            return { ...entry?.start.ref, ...(entry?.version ? { version: entry.version } : {}) }
+            return { ...entry.start.ref, ...(entry.version ? { version: entry.version } : {}) }
           }),
           waitMs,
+          includePendingDetail: true,
         }, { signal: controller.signal })
         if (controller.signal.aborted) continue
+        if (activeOrganization() !== context.organizationId) return
         useRemoteThreadStore.getState().apply(result, keys, Date.now())
         const unchecked = result.threads.length > 0 && result.threads.every((thread) => !thread.changed && thread.stale)
         failures = unchecked ? failures + 1 : 0
         const changed = result.threads.some((thread) => thread.changed)
         const backoff = Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** Math.max(0, failures - 1))
         const next = unchecked ? backoff : changed || waitMs > 0 ? 0 : result.retryAfterMs ?? 0
-        await pause(Math.max(next, MIN_CALL_INTERVAL_MS - (Date.now() - calledAt)))
+        const floor = changed ? 250 : MIN_CALL_INTERVAL_MS
+        await pause(poller, Math.max(next, floor - (Date.now() - calledAt)))
       } catch (error) {
         if (controller.signal.aborted) continue
         if (error instanceof DenApiError && error.status === 401) {
           return
         }
         failures += 1
-        useRemoteThreadStore.getState().markStale(keys)
-        await pause(Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** (failures - 1)))
+        useRemoteThreadStore.getState().markStale(keys, Date.now())
+        await pause(poller, Math.min(BACKOFF_MAX_MS, BACKOFF_BASE_MS * 2 ** (failures - 1)))
       } finally {
-        if (inflight?.controller === controller) inflight = null
+        if (poller.inflight?.controller === controller) poller.inflight = undefined
       }
     }
   } finally {
-    loopRunning = false
+    poller.running = false
   }
 }
 
@@ -589,18 +815,17 @@ export function useFollowRemoteThread(start: RemoteThreadStart | null, owner: Re
   const latest = useRef({ start, startedAt })
   latest.current = { start, startedAt }
   const key = start?.key ?? null
+  const cloudChat = start?.cloudChat === true
   const workspaceId = owner?.workspaceId ?? ""
   const sessionId = owner?.sessionId ?? ""
   const organizationId = useRemoteThreadOrganization()
-  useEffect(() => {
-    const current = latest.current
-    if (!key || !current.start || !organizationId) return
-    return useRemoteThreadStore.getState().watch(current.start, {
-      owner: workspaceId && sessionId ? { workspaceId, sessionId } : null,
-      organizationId,
-      startedAt: current.startedAt,
-    })
-  }, [key, workspaceId, sessionId, organizationId])
+  useLayoutEffect(() => {
+    const { start, startedAt } = latest.current
+    if (!key || !start || !organizationId) return
+    const owner = workspaceId && sessionId ? { workspaceId, sessionId } : null
+    const watch = () => useRemoteThreadStore.getState().watch(start, { owner, organizationId, startedAt })
+    return cloudChat && !owner && startedAt === null ? shareCloudView(key, organizationId, watch) : watch()
+  }, [key, cloudChat, workspaceId, sessionId, organizationId])
 }
 
 export function reviveRemoteThreads(followUps: readonly RemoteThreadFollowUp[], now = Date.now()) {
@@ -629,7 +854,7 @@ export function useRemoteThreadAttentionKey(): string {
     const rows: string[][] = []
     for (const entry of Object.values(state.threads)) {
       if (entry.organizationId !== organizationId) continue
-      if (entry.checkedAt === null || entry.status?.state !== "waiting") continue
+      if (entry.checkedAt === null || entry.status?.state !== "waiting" || optimisticRemoteAnswer(entry, Date.now())) continue
       for (const owner of Object.values(entry.owners)) {
         rows.push([owner.sessionId, entry.status.waitingFor ?? "question", entry.status.title ?? entry.start.title])
       }
@@ -637,6 +862,61 @@ export function useRemoteThreadAttentionKey(): string {
     return JSON.stringify(rows.sort())
   })
 }
+
+function isRemoteThreadWorking(entry: RemoteThreadEntry, now: number) {
+  return entry.status?.state === "starting" || entry.status?.state === "running" || Boolean(optimisticRemoteAnswer(entry, now))
+}
+
+export function remoteThreadWorkingSessionIds(
+  threads: Readonly<Record<string, RemoteThreadEntry>>,
+  organizationId: string | null,
+  now = Date.now(),
+  liveSync = false,
+): ReadonlySet<string> {
+  const owners = new Set<string>()
+  if (!organizationId) return owners
+  for (const entry of Object.values(threads)) {
+    if (entry.organizationId !== organizationId || !isRemoteThreadWorking(entry, now)) continue
+    const tracked = liveSync ? (entry.streamCovered || entry.viewers > 0) : remoteThreadNeedsStatus(entry, organizationId, now)
+    if (!tracked) continue
+    for (const { sessionId } of Object.values(entry.owners)) owners.add(sessionId)
+  }
+  return owners
+}
+
+export function useRemoteThreadWorkingSessionIds(liveSync: boolean): ReadonlySet<string> {
+  const organizationId = useRemoteThreadOrganization()
+  return useRemoteThreadStore(useShallow((state) => remoteThreadWorkingSessionIds(state.threads, organizationId, Date.now(), liveSync)))
+}
+
+export function getRemoteThreadWorkingSessionIds(): ReadonlySet<string> {
+  return remoteThreadWorkingSessionIds(useRemoteThreadStore.getState().threads, activeOrganization(), Date.now(), liveSyncEnabled)
+}
+
+let remoteWorkExpiry: { deadline: number; timer: ReturnType<typeof setTimeout> } | undefined
+
+function scheduleRemoteWorkExpiry() {
+  const now = Date.now()
+  let deadline = Infinity
+  if (!liveSyncEnabled) {
+    for (const entry of Object.values(useRemoteThreadStore.getState().threads)) {
+      if (entry.viewers !== 0 || !isRemoteThreadWorking(entry, now) || !Object.keys(entry.owners).length) continue
+      const expiresAt = remoteThreadPollingDeadline(entry)
+      if (expiresAt > now) deadline = Math.min(deadline, expiresAt)
+    }
+  }
+  if (remoteWorkExpiry?.deadline === deadline) return
+  if (remoteWorkExpiry) clearTimeout(remoteWorkExpiry.timer)
+  remoteWorkExpiry = Number.isFinite(deadline) ? { deadline, timer: setTimeout(() => {
+    remoteWorkExpiry = undefined
+    useRemoteThreadStore.setState((state) => ({ threads: state.threads }))
+    scheduleRemoteWorkExpiry()
+  }, deadline - now) } : undefined
+}
+
+useRemoteThreadStore.subscribe((state, previous) => {
+  if (state.threads !== previous.threads) scheduleRemoteWorkExpiry()
+})
 
 export function remoteThreadAttentionBySession(key: string): Map<string, RemoteThreadAttention> {
   const attention = new Map<string, RemoteThreadAttention>()

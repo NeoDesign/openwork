@@ -56,6 +56,9 @@ export const headlessModelAccessSchema = z.strictObject({
 })
 export type HeadlessModelAccess = z.infer<typeof headlessModelAccessSchema>
 
+export const agentChatProfileSchema = z.literal("agent_chat")
+export type AgentChatProfile = z.infer<typeof agentChatProfileSchema>
+
 export type HeadlessRunnerActor = { userId: string; organizationId: string }
 
 export type HeadlessRunnerDeps = {
@@ -77,6 +80,7 @@ export const runnerTurnSchema = z.object({
   status: z.string(),
   model: z.string().nullable().optional(),
   modelAccessRequired: z.boolean().optional(),
+  profile: agentChatProfileSchema.optional(),
   error: z.string().nullable(),
   usage: z.object({ inputTokens: z.number(), cachedInputTokens: z.number(), outputTokens: z.number() }).optional(),
   createdAt: z.number().optional(),
@@ -318,6 +322,7 @@ export type RunnerCapabilities = {
   tasks?: boolean
   documentNavigation?: boolean
   teachingNavigation?: boolean
+  officeVisualReview?: boolean
   browserRecovery?: boolean
 }
 export const RUNNER_DESKTOP_VIEWS = ["browser", "computer"] as const
@@ -329,7 +334,7 @@ export type RunnerDesktopView = (typeof RUNNER_DESKTOP_VIEWS)[number]
  * names it after its first answer; `memoryOf` shares memory/ with another of their conversations (legacy chats);
  * `memoryScope: "owner"` keeps memory/ with the owner, shared by all their chats (per-chat session cells).
  */
-export type RunnerSessionSettings = { owner?: string; ref?: string; timeZone?: string; autoTitle?: boolean; memoryOf?: string; memoryScope?: "owner" }
+export type RunnerSessionSettings = { differentlyOrganizationId?: string; differentlyUserId?: string; owner?: string; ref?: string; timeZone?: string; autoTitle?: boolean; memoryOf?: string; memoryScope?: "owner" }
 
 const capabilityFields = (input: RunnerCapabilities & RunnerSessionSettings) => ({
   ...(input.files !== undefined ? { files: input.files } : {}),
@@ -340,8 +345,11 @@ const capabilityFields = (input: RunnerCapabilities & RunnerSessionSettings) => 
   ...(input.tasks !== undefined ? { tasks: input.tasks } : {}),
   ...(input.documentNavigation !== undefined ? { documentNavigation: input.documentNavigation } : {}),
   ...(input.teachingNavigation !== undefined ? { teachingNavigation: input.teachingNavigation } : {}),
+  ...(input.officeVisualReview !== undefined ? { officeVisualReview: input.officeVisualReview } : {}),
   ...(input.browserRecovery !== undefined ? { browserRecovery: input.browserRecovery } : {}),
   ...(input.owner ? { owner: input.owner } : {}),
+  ...(input.differentlyUserId ? { differentlyUserId: input.differentlyUserId } : {}),
+  ...(input.differentlyOrganizationId ? { differentlyOrganizationId: input.differentlyOrganizationId } : {}),
   ...(input.ref ? { ref: input.ref } : {}),
   ...(input.timeZone ? { timeZone: input.timeZone } : {}),
   ...(input.autoTitle !== undefined ? { autoTitle: input.autoTitle } : {}),
@@ -349,6 +357,7 @@ const capabilityFields = (input: RunnerCapabilities & RunnerSessionSettings) => 
   ...(input.memoryScope ? { memoryScope: input.memoryScope } : {}),
 })
 
+const ENGINE_REFUSALS: ReadonlySet<string> = new Set(["invalid_request", "engine_unavailable"])
 const unknownSetting = (status: number, payload: unknown) => status === 400 && errorCode(payload, "invalid_request") === "invalid_request"
 
 const runnerLiveEventSchema = z.looseObject({ type: z.string() })
@@ -371,7 +380,7 @@ export function createHeadlessRunnerClient(deps: HeadlessRunnerDeps) {
   return {
     async desktopViewer(sessionId: string, input: { view: "browser" | "computer"; control: boolean; origin: string }) {
       const { status, payload } = await request(deps, "POST", `${sessionPath(sessionId)}/desktop/viewer`, input, 180_000)
-      const parsed = z.union([z.object({ state: z.literal("paused") }), z.object({ state: z.literal("connected"), url: z.string().url(), expiresAt: z.number(), paused: z.boolean() })]).safeParse(payload)
+      const parsed = z.union([z.object({ state: z.literal("paused") }), z.object({ state: z.literal("connected"), url: z.string().url(), expiresAt: z.number(), paused: z.boolean(), workspaceNotice: z.string().optional(), checkpointAt: z.string().optional() })]).safeParse(payload)
       if (status !== 200 || !parsed.success) return { ok: false as const, status, error: errorCode(payload, "desktop_unavailable") }
       return { ok: true as const, value: parsed.data }
     },
@@ -386,7 +395,7 @@ export function createHeadlessRunnerClient(deps: HeadlessRunnerDeps) {
       return { ok: status === 200, error: errorCode(payload, "desktop_unavailable") }
     },
     async createSession(
-      input: { title?: string; instructions?: string; repeats?: RunnerRepeatLimits; memoryScope?: "owner" } & RunnerCapabilities = {},
+      input: { title?: string; instructions?: string; repeats?: RunnerRepeatLimits } & RunnerCapabilities & Pick<RunnerSessionSettings, "timeZone" | "memoryScope"> = {},
     ): Promise<RunnerResult<{ id: string }>> {
       const base = {
         ...(input.title ? { title: input.title.slice(0, 200) } : {}),
@@ -404,15 +413,37 @@ export function createHeadlessRunnerClient(deps: HeadlessRunnerDeps) {
       id: string,
       input: { title?: string; instructions?: string; repeats?: RunnerRepeatLimits } & RunnerCapabilities & RunnerSessionSettings & {
         strict?: boolean
-      } = {},
-    ): Promise<RunnerResult<{ id: string; created: boolean }>> {
+      } & ({ profile?: undefined } | { profile: AgentChatProfile; owner: string; engine?: "pi-durable" }) = {},
+    ): Promise<RunnerResult<{ id: string; created: boolean; engine?: "pi-durable" }>> {
       const base = {
         ...(input.title ? { title: input.title.slice(0, 200) } : {}),
         ...(input.instructions !== undefined ? { instructions: input.instructions.slice(0, 20_000) } : {}),
       }
       const extras = { ...(input.repeats ? { repeats: input.repeats } : {}), ...capabilityFields(input) }
+      if (input.profile === "agent_chat") {
+        const path = sessionPath(id)
+        const body = { ...base, ...extras, profile: input.profile }
+        let { status, payload } = await request(deps, "PUT", path, input.engine ? { ...body, engine: input.engine } : body)
+        if (input.engine && status === 400 && ENGINE_REFUSALS.has(errorCode(payload, ""))) {
+          ({ status, payload } = await request(deps, "PUT", path, body))
+        }
+        const saved = z.object({ id: z.literal(id), profile: agentChatProfileSchema, engine: z.literal("pi-durable").optional() }).safeParse(payload)
+        if ((status !== 200 && status !== 201) || !saved.success) return { ok: false, status, error: errorCode(payload, "headless_agent_chat_unavailable") }
+        const { engine } = saved.data
+        return { ok: true, value: { id: saved.data.id, created: status === 201, ...(engine ? { engine } : {}) } }
+      }
       let { status, payload } = await request(deps, "PUT", sessionPath(id), { ...base, ...extras })
       let compatible: Record<string, unknown> = extras
+      if (unknownSetting(status, payload) && input.officeVisualReview !== undefined) {
+        const { officeVisualReview: _review, ...rest } = compatible
+        compatible = rest
+        ;({ status, payload } = await request(deps, "PUT", sessionPath(id), { ...base, ...compatible }))
+      }
+      if (unknownSetting(status, payload) && input.differentlyOrganizationId !== undefined) {
+        const { differentlyOrganizationId: _organization, differentlyUserId: _user, ...rest } = compatible
+        compatible = rest
+        ;({ status, payload } = await request(deps, "PUT", sessionPath(id), { ...base, ...compatible }))
+      }
       if (unknownSetting(status, payload) && input.teachingNavigation !== undefined) {
         const { teachingNavigation: _teaching, ...rest } = compatible
         compatible = rest
@@ -488,6 +519,26 @@ export function createHeadlessRunnerClient(deps: HeadlessRunnerDeps) {
       return { ok: true, value: { content: await response.text() } }
     },
 
+    async sendAgentChatTurn(input: {
+      sessionId: string
+      messageId: string
+      prompt: string
+      model?: string
+      attachments?: string[]
+      agentChatToken: string
+      modelAccess?: HeadlessModelAccess
+      resumeGrant?: string
+      interrupt?: boolean
+    }): Promise<RunnerResult<{ state: string }>> {
+      const { sessionId, messageId, prompt, model, agentChatToken, modelAccess, resumeGrant, interrupt, attachments } = input
+      const { status, payload } = await request(deps, "POST", `${sessionPath(sessionId)}/turns`, {
+        messageId, prompt, model, interrupt, ...(attachments?.length ? { attachments } : {}), credentials: { agentChatToken, modelAccess, ...(resumeGrant ? { resumeGrant } : {}) },
+      })
+      const accepted = z.object({ state: z.string(), turn: z.object({ profile: agentChatProfileSchema }) }).safeParse(payload)
+      if (status !== 202 || !accepted.success) return { ok: false, status, error: errorCode(payload, "headless_agent_chat_unavailable") }
+      return { ok: true, value: { state: accepted.data.state } }
+    },
+
     async sendTurn(
       actor: HeadlessRunnerActor,
       input: {
@@ -516,7 +567,7 @@ export function createHeadlessRunnerClient(deps: HeadlessRunnerDeps) {
           ...(model ? { model } : {}),
           ...(modelAccessRequired ? { modelAccessRequired: true } : {}),
           ...(input.readOnly || input.mcpReadOnly ? { readOnly: true } : {}),
-          ...((input.readOnly || input.mcpReadOnly) && input.mcpScopes?.length ? { scopes: input.mcpScopes } : {}),
+          ...(input.mcpScopes?.length ? { scopes: input.mcpScopes } : {}),
         })
         const modelAccess = issued.modelAccess ?? await deps.modelAccess?.(actor, { ...(model ? { model } : {}), ...(modelAccessRequired ? { modelAccessRequired: true } : {}) })
         return { ...issued, modelAccess }

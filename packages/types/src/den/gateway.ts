@@ -1,4 +1,5 @@
 import type {
+  BudgetAuthority,
   GatewayAwsSsoSettings,
   InferenceProviderCredentialKind,
   InferenceProviderCredentialMode,
@@ -6,6 +7,7 @@ import type {
   InferenceProviderStatus,
 } from "./inference.js";
 import type { GatewayCustomProviderStatus } from "./gateway-custom-providers.js";
+import type { GatewayLiteLlmSignInCheck } from "./gateway-litellm-sign-in.js";
 
 export {
   INFERENCE_PROVIDER_CREDENTIAL_KINDS as GATEWAY_PROVIDER_CREDENTIAL_KINDS,
@@ -190,6 +192,7 @@ export interface GatewayProviderCredentialSummary {
   kind: InferenceProviderCredentialKind;
   status: InferenceProviderCredentialStatus;
   expiresAt: string | null;
+  externalId?: string;
 }
 
 export interface GatewayProviderSummary {
@@ -232,7 +235,7 @@ export type GatewayLiteLlmAttentionReason = "not_in_litellm" | "no_key_to_mirror
 
 export interface GatewayLiteLlmStatus {
   mode: InferenceProviderCredentialMode;
-  keySource: "personal" | "issued" | "entra" | null;
+  keySource: "personal" | "issued" | "entra" | "oidc" | null;
   issueStrategy: "per_team" | "mirror" | null;
   mirrorFallback: "per_team" | "error" | null;
   issuedMemberCount: number;
@@ -247,7 +250,12 @@ export interface GatewayLiteLlmStatus {
   teamCount: number;
   connectedMemberCount: number;
   entraScope?: string;
+  oidcIssuer?: string;
+  oidcScope?: string;
+  signInCheck?: GatewayLiteLlmSignInCheck | null;
 }
+
+export * from "./gateway-litellm-sign-in.js";
 
 export interface GatewayLiteLlmSyncResult {
   modelCount: number;
@@ -272,9 +280,12 @@ export interface GatewayTrueFoundryStatus {
   gatewayBaseUrl: string | null;
   createMissingUsers: boolean;
   trackUsageCosts: boolean;
+  budgetAuthority: BudgetAuthority;
+  activeOpenWorkLimits: { provider: boolean; organization: boolean };
   hasAdminKey: boolean;
   lastSyncedAt: string | null;
   lastSyncError: string | null;
+  discoveryWarning?: string | null;
   modelCount: number;
   availableModels: Array<{ id: string; name: string }>;
   selectedModelIds: string[] | null;

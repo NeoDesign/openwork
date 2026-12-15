@@ -1,3 +1,4 @@
+import { isTrueFoundryProviderId, trueFoundryBudgetAuthority } from "@openwork-ee/gateway-catalog/truefoundry"
 import { and, asc, desc, eq, inArray, isNotNull, isNull, sql } from "@openwork-ee/den-db/drizzle"
 import { AuthUserTable, GatewayProviderModelTable, GatewayProviderTable, GatewayRequestLogTable, GatewayUsageRollupTable, MemberTable, OrganizationTable, TeamMemberTable, TeamTable } from "@openwork-ee/den-db/schema"
 import { isDenTypeId } from "@openwork-ee/utils/typeid"
@@ -400,17 +401,16 @@ export async function readGatewayUsage(organizationId: typeof GatewayProviderTab
 
   const seriesRows = db.select({
     kind: sql<string>`'series'`.as("kind"), id: daily.seriesId,
-    buckets: sql<z.infer<typeof bucketsSchema>>`json_arrayagg(json_object('date', ${daily.date}, 'requestCount', ${daily.requestCount}, 'successfulUnreportedRequests', ${daily.successfulUnreportedRequests}, 'upstreamErrorUnreportedRequests', ${daily.upstreamErrorUnreportedRequests}, 'unreachableUnreportedRequests', ${daily.unreachableUnreportedRequests}, 'abortedUnreportedRequests', ${daily.abortedUnreportedRequests}, 'rejectedUnreportedRequests', ${daily.rejectedUnreportedRequests}, 'totalTokens', ${daily.totalTokens}, 'unreportedRequests', ${daily.unreportedRequests}, 'totalCostMicroUsd', ${daily.totalCostMicroUsd}, 'unpricedRequests', ${daily.unpricedRequests}))`
-      .mapWith((value: unknown) => bucketsSchema.parse(typeof value === "string" ? JSON.parse(value) : value)).as("buckets"),
+    buckets: sql`json_arrayagg(json_object('date', ${daily.date}, 'requestCount', ${daily.requestCount}, 'successfulUnreportedRequests', ${daily.successfulUnreportedRequests}, 'upstreamErrorUnreportedRequests', ${daily.upstreamErrorUnreportedRequests}, 'unreachableUnreportedRequests', ${daily.unreachableUnreportedRequests}, 'abortedUnreportedRequests', ${daily.abortedUnreportedRequests}, 'rejectedUnreportedRequests', ${daily.rejectedUnreportedRequests}, 'totalTokens', ${daily.totalTokens}, 'unreportedRequests', ${daily.unreportedRequests}, 'totalCostMicroUsd', ${daily.totalCostMicroUsd}, 'unpricedRequests', ${daily.unpricedRequests}))`.as("buckets"),
     label: sql<string | null>`null`.as("option_label"),
   }).from(daily).groupBy(daily.seriesId).limit(MAX_SERIES + 1).as("usage_series")
   const optionRows = (query.groupBy === "team" ? db.select({
     kind: sql<string>`'option'`.as("kind"), id: sql<string>`${TeamTable.id}`.as("option_id"),
-    buckets: sql<z.infer<typeof bucketsSchema>>`json_array()`.as("buckets"),
+    buckets: sql`null`.as("buckets"),
     label: sql<string | null>`${TeamTable.name}`.as("option_label"),
   }).from(TeamTable).where(eq(TeamTable.organizationId, organizationId)).limit(MAX_OPTIONS + 1) : db.select({
     kind: sql<string>`'option'`.as("kind"), id: sql<string>`${sources.filterId}`.as("option_id"),
-    buckets: sql<z.infer<typeof bucketsSchema>>`json_array()`.as("buckets"),
+    buckets: sql`null`.as("buckets"),
     label: sql<string | null>`null`.as("option_label"),
   }).from(sources).where(isNotNull(sources.filterId)).groupBy(sources.filterId).limit(MAX_OPTIONS + 1)).as("usage_options")
   const rowsQuery = db.select({ kind: seriesRows.kind, id: seriesRows.id, buckets: seriesRows.buckets, label: seriesRows.label }).from(seriesRows)
@@ -496,8 +496,9 @@ export async function readGatewayUsage(organizationId: typeof GatewayProviderTab
     const label = query.groupBy === "model"
       ? usageModelLabel(row.id, modelLabels) ?? (modelHex === "~" ? "Unreported model" : Buffer.from(modelHex, "hex").toString("utf8"))
       : options.get(row.id) ?? removedLabel
-    if (row.buckets.some((bucket) => safeCount(bucket.totalTokens) > 0 || safeCount(bucket.totalCostMicroUsd) > 0)) seriesLabels.set(row.id, label)
-    for (const bucket of row.buckets) {
+    const buckets = bucketsSchema.parse(typeof row.buckets === "string" ? JSON.parse(row.buckets) : row.buckets)
+    if (buckets.some((bucket) => safeCount(bucket.totalTokens) > 0 || safeCount(bucket.totalCostMicroUsd) > 0)) seriesLabels.set(row.id, label)
+    for (const bucket of buckets) {
       const day = days.get(bucket.date)
       if (!day) throw new Error("Gateway usage date outside requested UTC range")
       requestCount = safeCount(requestCount + safeCount(bucket.requestCount))
@@ -580,15 +581,19 @@ async function readMemberTokenMix(organizationId: typeof GatewayProviderTable.$i
   return [...mixes.values()].filter((mix) => mix.measuredRequests > 0).sort((a, b) => a.seriesId.localeCompare(b.seriesId, "en"))
 }
 
-async function readMemberModels(organizationId: typeof GatewayProviderTable.$inferSelect.organization_id, memberId: GatewayMemberId, baseUrl: string): Promise<GatewayMemberModel[]> {
+async function readMemberModelAccess(organizationId: typeof GatewayProviderTable.$inferSelect.organization_id, memberId: GatewayMemberId, baseUrl: string) {
+  const models: GatewayMemberModel[] = []
+  const providerManagedBudgets: NonNullable<GatewayMemberUsageResponse["providerManagedBudgets"]> = []
   const providers = (await db.select().from(GatewayProviderTable).where(eq(GatewayProviderTable.organization_id, organizationId)).orderBy(asc(GatewayProviderTable.name)))
     .filter((provider) => provider.status === "active")
-  if (!providers.length) return []
+  if (!providers.length) return { models, providerManagedBudgets }
   const reads = await readGatewaySummaries({ identities: false, manage: false, memberId, organizationId, providers })
-  const models: GatewayMemberModel[] = []
   for (const provider of providers) {
     if (!effectiveGatewaySummaryGrants(provider, memberId, reads).length) continue
     const summary = await gatewaySummary(provider, memberId, baseUrl, false, {}, reads)
+    if (isTrueFoundryProviderId(provider.provider_id) && trueFoundryBudgetAuthority(provider.settings) === "provider") {
+      providerManagedBudgets.push({ id: provider.id, name: provider.name })
+    }
     for (const model of summary.models) {
       models.push({
         id: model.id, name: model.name || model.upstreamModelId, providerName: provider.name, providerId: provider.provider_id,
@@ -597,24 +602,25 @@ async function readMemberModels(organizationId: typeof GatewayProviderTable.$inf
       })
     }
   }
-  return models
+  return { models, providerManagedBudgets }
 }
 
 export async function readMemberGatewayUsage(input: { organizationId: typeof GatewayProviderTable.$inferSelect.organization_id; memberId: GatewayMemberId; days: number; baseUrl: string }, now = new Date()): Promise<GatewayMemberUsageResponse> {
   const toMs = Math.floor(now.getTime() / DAY_MS) * DAY_MS
   const fromSeconds = (toMs - (input.days - 1) * DAY_MS) / 1000
   const endSeconds = (toMs + DAY_MS) / 1000
-  const [{ usage }, tokenMix, models] = await Promise.all([
+  const [{ usage }, tokenMix, { models, providerManagedBudgets }] = await Promise.all([
     readGatewayUsage(input.organizationId, { groupBy: "model", days: input.days, filterIds: [], memberId: input.memberId }, now),
     readMemberTokenMix(input.organizationId, input.memberId, fromSeconds, endSeconds),
-    readMemberModels(input.organizationId, input.memberId, input.baseUrl),
+    readMemberModelAccess(input.organizationId, input.memberId, input.baseUrl),
   ])
-  return { usage: { ...usage, filterOptions: [] }, tokenMix, models }
+  return { usage: { ...usage, filterOptions: [] }, tokenMix, models, ...(providerManagedBudgets.length ? { providerManagedBudgets } : {}) }
 }
 
 export function registerOrgGatewayUsageRoutes<T extends { Variables: OrgRouteVariables }>(app: Hono<T>) {
   app.get("/v1/gateway/usage/me", describeRoute({
     tags: ["Gateway Usage Limits"], summary: "Read own Gateway usage by UTC day",
+    ...{ "x-mcp": true },
     description: "The caller's own AI Gateway usage, by model, over the last `days` UTC calendar days including today (default 30, 1-366): the same report as GET /v1/inference-providers/usage with groupBy=model, scoped to the caller's membership and without organization filter options. Reads raw request logs and retained rollups; cost is the stored approximate cost in integer micro-USD, never repriced. tokenMix lists, per model series, the input (excluding cache), output, cache read and cache write tokens of requests that reported both input and output tokens. models lists the Gateway models the caller can use now, with the listed price from the model's catalog config (USD per 1M tokens) or null when it has none. Any member can read their own usage; no Gateway permission is needed. Requires enabled Gateway management.",
     security: [{ denApiKey: [] }, { bearerAuth: [] }],
     responses: {
@@ -642,6 +648,7 @@ export function registerOrgGatewayUsageRoutes<T extends { Variables: OrgRouteVar
 
   app.get("/v1/inference-providers/usage", describeRoute({
     tags: ["Inference Providers"], summary: "Read organization Gateway usage by UTC day",
+    ...{ "x-mcp": true },
     description: "Defaults to model grouping and the last 31 UTC calendar days including today. Empty filters mean all. Counts org_provider, openwork_openrouter and openwork_free traffic. requestCount includes completed request records of all outcomes, including gateway rejections and interrupted requests; unreportedRequests counts records without total tokens, not just successful generations with missing usage. uncountableRequests breaks missing token totals down by outcome (ok, upstream_error, upstream_unreachable, client_aborted, rejected); individual counts are null when historical summaries cannot separate them. These diagnostic counts are separate from plotted usage. Team requestCount and uncountableRequests sum current team attributions like the other totals. Token values omit zero subtotals, and series with neither positive tokens nor positive cost are omitted. Returns tokens and stored approximate cost in integer micro-USD in the same snapshot, without repricing historical requests. totalTokens, unreportedRequests and daily values remain token-only. totalCostMicroUsd sums known stored costs; unpricedRequests counts missing cost observations, or is null when legacy rollup observation counts leave coverage unknown. Daily costValues use the same stable series IDs: zero subtotals with missing or unknown cost coverage are null, fully observed zero costs are 0, and positive recorded subtotals remain numeric even with incomplete coverage indicated by unpricedRequests. Team view attributes each active org member's usage to every distinct current team membership; members without a team are omitted. Team token, cost and missing-observation totals sum these attributions and may exceed model/person totals; cost coverage is evaluated per team/day. No teams returns emptyReason=no_teams, zero totals and missing counts, and empty daily maps without querying usage. Absent keys in a day's sparse values and costValues maps mean no usage and are zero. Limits: 100 filter IDs, 366 days, 10,000 series and 20,000 filter options; oversized results fail without truncation.",
     responses: {
       200: jsonResponse("Gateway usage", responseSchema),

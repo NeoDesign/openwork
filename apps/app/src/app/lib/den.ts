@@ -1,14 +1,30 @@
 import {
   boundRemoteSessionsResponseSchema,
+  cloudChatBindingSchema,
+  cloudChatComposerSchema,
+  cloudChatComputersSchema,
+  cloudChatListSchema,
+  cloudChatLiveCursorSchema,
+  cloudChatLiveReplySchema,
+  cloudChatRunsSchema,
+  cloudChatSchema,
+  cloudChatSessionIdSchema,
+  type CloudChat,
+  type CloudChatLiveReply,
+  type CloudChatRuns,
+  memberSessionListResponseSchema,
   remoteSessionStreamSnapshotEventSchema,
   remoteSessionStreamUpdateEventSchema,
   remoteSessionTailResponseSchema,
   type BoundRemoteSession,
+  type MemberSessionListResponse,
   type RemoteSessionStreamSnapshotEvent,
   type RemoteSessionStreamUpdateEvent,
   type RemoteSessionTailResponse,
 } from "@openwork/types/den/remote-sessions";
 import { memberSandboxStatusSchema } from "@openwork/types/den/sandbox-organizations";
+import { mcpRegistrationStatusSchema, type McpRegistrationStatus } from "@openwork/types/den/mcp-registration";
+import { DenActivationError } from "./enterprise-activation";
 import { builtMcpAppCatalogSchema, type BuiltMcpAppCatalogEntry } from "./built-mcp-app-catalog";
 import {
   normalizeDesktopConfig,
@@ -20,7 +36,55 @@ import {
   AUTOMATION_SCHEDULE_KINDS,
   AUTOMATION_SCHEDULE_KINDS_HEADER,
 } from "@openwork/types/automations";
+import {
+  personalAgentCallAppResponseSchema,
+  personalAgentChatTurnResponseSchema,
+  personalAgentDesktopViewerResponseSchema,
+  personalAgentFilePreviewManifestSchema,
+  personalAgentOpenAppResponseSchema,
+  personalAgentStandingChatSchema,
+} from "@openwork/types/den/personal-agents";
+import type {
+  CreatePersonalAgent,
+  CreatePersonalAgentChangeRequest,
+  CreatePersonalAgentRoutine,
+  PersonalAgentCallApp,
+  PersonalAgentCallAppResponse,
+  PersonalAgentChatResponse,
+  PersonalAgentDesktopActionRequest,
+  PersonalAgentDesktopViewerRequest,
+  PersonalAgentDesktopViewerResponse,
+  PersonalAgentDetail,
+  PersonalAgentFilePreviewManifest,
+  PersonalAgentList,
+  PersonalAgentMemory,
+  PersonalAgentOpenAppResponse,
+  PersonalAgentPendingChange,
+  RememberForPersonalAgent,
+  SetPersonalAgentMemory,
+  PersonalAgentRequest,
+  PersonalAgentRequestDecision,
+  PersonalAgentRequestList,
+  PersonalAgentRoutineList,
+  PersonalAgentRunList,
+  PersonalAgentRunResponse,
+  PersonalAgentShareList,
+  PersonalAgentShareRole,
+  PersonalAgentToolCatalog,
+  RunPersonalAgentNow,
+  SendPersonalAgentChatMessage,
+  SetPersonalAgentChat,
+  UpdatePersonalAgent,
+  UpdatePersonalAgentRoutine,
+} from "@openwork/types/den/personal-agents";
+import type { DecideToolApproval, ToolApproval, ToolApprovalList } from "@openwork/types/den/tool-permissions";
+import {
+  cloudCodingOverviewSchema, cloudCodingPushApprovalListSchema, cloudCodingPushApprovalSchema,
+  cloudCodingPushDecisionInputSchema, cloudCodingRedirectSchema, type CloudCodingPushDecisionInput,
+} from "@openwork/types/den/cloud-coding";
 import type { GatewayAuthorizationRequest, GatewayProviderSummary } from "@openwork/types/den/gateway";
+import { canAnswerTestPrompt, gatewayModelConfigurationError, sortModelsNewestFirst } from "@openwork/types/den/inference";
+import { claimNotificationResponseSchema, notificationListSchema, type Notification } from "@openwork/types/den/notifications";
 import { parseGatewayUsableModel } from "./gateway-usable-model";
 import type { DesktopStartupReport } from "@openwork/types/den/diagnostics";
 import {
@@ -29,6 +93,7 @@ import {
 } from "../../react-app/domains/session/surface/model-removal-inventory";
 export type { ModelRemovalInventory } from "../../react-app/domains/session/surface/model-removal-inventory";
 import { activationStateSchema, type ActivationEventRequest, type ActivationState } from "@openwork/types/den/activation";
+import { listAllConnectorRequests, connectorAccessRequestResponseSchema } from "@openwork/types/den/connector-access-requests";
 import { deviceShareOptionsSchema, type DeviceShareOptions } from "@openwork/types/den/device-provider-share";
 import {
   remoteSessionStatusResultSchema,
@@ -71,6 +136,7 @@ import {
   type RemoteDeviceDisconnectResponse,
   type RemoteDeviceRegisterRequest,
 } from "@openwork/types/den/remote-devices";
+import { computerListResponseSchema, listedComputerSchema, type ComputerAccessSetting, type ListedComputer } from "@openwork/types/den/computers";
 
 export type { SharedDesktopConfig };
 export { normalizeDesktopConfig };
@@ -86,6 +152,7 @@ import {
   getDesktopBootstrapConfig as getDesktopBootstrapConfigFromShell,
   readDesktopDistributionInfo,
   readInitialDesktopBootstrapConfig,
+  resolveEnterpriseActivationTarget,
   setDesktopBootstrapConfig as setDesktopBootstrapConfigInShell,
   type DesktopBootstrapConfig as ShellDesktopBootstrapConfig,
 } from "./desktop";
@@ -127,6 +194,8 @@ export const CLOUD_MCP_SYNC_MARKER_STORAGE_KEY = "openwork.den.mcp.sync";
 const ORG_PROXY_HEADER = "x-openwork-legacy-org-id";
 const ORG_SCOPE_HEADER = "x-openwork-org-id";
 const DEFAULT_DEN_TIMEOUT_MS = 12_000;
+const CLOUD_CHAT_LIVE_HOLD_MS = 5_000;
+const CLOUD_CHAT_FILE_TRANSFER_TIMEOUT_MS = 120_000;
 
 const BUILD_DEN_BASE_URL =
   readOpenworkGatewayDenBaseUrl() ||
@@ -224,6 +293,7 @@ export type DenBootstrapPrepared = DenBootstrapOrgSkill & {
 export type DenEnterpriseActivation = {
   activatedAt: string;
   denBaseUrl: string;
+  denApiBaseUrl?: string | null;
 };
 
 export type DenBootstrapConfig = DenBaseUrls & {
@@ -343,7 +413,7 @@ export type DenOrgGatewayProvider = Pick<GatewayProviderSummary, "id" | "provide
 export type DenOrgUsableGatewayProvider = Pick<
   GatewayProviderSummary,
   "id" | "providerId" | "name" | "source" | "credentialStatus" | "updatedAt" | "models" | "authorizationRequests"
->;
+> & { gatewayBaseUrl?: string; providerNpm?: string };
 
 export type DenOrgLlmProviderModel = {
   id: string;
@@ -407,6 +477,7 @@ export type DenExternalMcpConnection = {
 };
 
 export type DenExternalMcpPreset = {
+  registrationStatus?: McpRegistrationStatus;
   presetId: string;
   displayName: string;
   description: string;
@@ -532,6 +603,24 @@ export function isDenSessionRevokedError(error: unknown): boolean {
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null;
+}
+
+export type DenBuiltMcpAppPublicSharing = {
+  revisionId: string;
+  publicUrl: string | null;
+  canPublish: boolean;
+  blockedBy: "tools" | "storage" | null;
+};
+
+function parseBuiltMcpAppPublicSharing(payload: unknown): DenBuiltMcpAppPublicSharing {
+  if (
+    !isRecord(payload) ||
+    typeof payload.revisionId !== "string" || !payload.revisionId ||
+    (payload.publicUrl !== null && (typeof payload.publicUrl !== "string" || !payload.publicUrl)) ||
+    typeof payload.canPublish !== "boolean"
+  ) throw new Error("Invalid public sharing response.");
+  const blockedBy = payload.blockedBy === "tools" || payload.blockedBy === "storage" ? payload.blockedBy : null;
+  return { revisionId: payload.revisionId, publicUrl: payload.publicUrl, canPublish: payload.canPublish, blockedBy };
 }
 
 function readStringArray(value: unknown): string[] {
@@ -740,7 +829,7 @@ function ensureDenApiBasePath(input: string | null | undefined): string | null {
 
 const HOSTED_DEN_APEX_HOST = "openworklabs.com";
 
-function isHostedDenHost(hostname: string): boolean {
+export function isHostedDenHost(hostname: string): boolean {
   const normalized = hostname.trim().toLowerCase();
   return normalized === HOSTED_DEN_APEX_HOST || normalized.endsWith(`.${HOSTED_DEN_APEX_HOST}`);
 }
@@ -854,6 +943,10 @@ export function resolveCloudMcpResourceUrl(resource: string | null | undefined):
   }
 }
 
+function isEnterpriseDesktop(): boolean {
+  return isDesktopRuntime() && readDesktopDistributionInfo().flavor === "enterprise";
+}
+
 function resolveDenBootstrapConfig(
   input: {
     baseUrl: string;
@@ -871,8 +964,10 @@ function resolveDenBootstrapConfig(
     enterpriseActivation?: DenEnterpriseActivation | null;
   },
 ): DenBootstrapConfig {
+  const boundApiBaseUrl = isEnterpriseDesktop() ? input.enterpriseActivation?.denApiBaseUrl : null;
   return {
     ...resolveDenBaseUrls(input),
+    ...(boundApiBaseUrl ? { apiBaseUrl: normalizeDenBaseUrl(boundApiBaseUrl) ?? boundApiBaseUrl } : {}),
     source: input.source === "file" || input.fromFile === true ? "file" : "default",
     requireSignin: input.requireSignin === true,
     ...(typeof input.requireActivation === "boolean"
@@ -936,7 +1031,7 @@ async function resolveDenBootstrapConfigWithRuntimeApi(
   input: Parameters<typeof resolveDenBootstrapConfig>[0],
 ): Promise<DenBootstrapConfig> {
   const resolved = resolveDenBootstrapConfig(input);
-  if (!isDesktopRuntime()) {
+  if (!isDesktopRuntime() || isEnterpriseDesktop()) {
     return resolved;
   }
 
@@ -965,8 +1060,27 @@ async function resolveBootBootstrapConfig(
 }
 
 export async function resolveDenBaseUrlsForDestination(
-  input: { baseUrl: string; apiBaseUrl?: string | null },
-): Promise<DenBaseUrls> {
+  input: { baseUrl: string; apiBaseUrl?: string | null; allowPrompt?: boolean },
+): Promise<DenBaseUrls & { approvalToken?: string }> {
+  if (isEnterpriseDesktop()) {
+    const result = await resolveEnterpriseActivationTarget({
+      baseUrl: input.baseUrl,
+      ...(input.allowPrompt !== undefined ? { allowPrompt: input.allowPrompt } : {}),
+    });
+    if (result.status === "confirmation_required") {
+      throw new DenActivationError(result.reason, result.message);
+    }
+    if (result.status === "approved") {
+      return { baseUrl: result.webOrigin, apiBaseUrl: result.apiBaseUrl ?? result.apiOrigin, approvalToken: result.approvalToken };
+    }
+    if (result.status === "declined") {
+      throw new DenActivationError("activation_declined", "Linking was cancelled.");
+    }
+    if (result.status === "invalid") {
+      throw new DenActivationError("activation_invalid", result.message ?? "Enter a valid OpenWork server address.");
+    }
+    throw new DenActivationError("activation_unavailable", result.message ?? "Open OpenWork and try again.");
+  }
   const resolved = resolveDenBaseUrls(input);
   if (input.apiBaseUrl || !isDesktopRuntime()) {
     return resolved;
@@ -1197,7 +1311,7 @@ export async function refreshDenBootstrapConfigFromShell(): Promise<DenBootstrap
 }
 
 export async function setDenBootstrapConfig(
-  next: ShellDesktopBootstrapConfig,
+  next: ShellDesktopBootstrapConfig & { enterpriseApprovalToken?: string },
   options?: { dispatchSettingsChanged?: boolean },
 ): Promise<DenBootstrapConfig> {
   const previous = readDenBootstrapConfig();
@@ -1212,6 +1326,7 @@ export async function setDenBootstrapConfig(
   if (isDesktopRuntime()) {
     desktopBootstrapGeneration += 1;
     const persisted = await setDesktopBootstrapConfigInShell({
+      ...(next.enterpriseApprovalToken ? { enterpriseApprovalToken: next.enterpriseApprovalToken } : {}),
       baseUrl: normalized.baseUrl,
       apiBaseUrl: normalized.apiBaseUrl,
       requireSignin: normalized.requireSignin,
@@ -1225,7 +1340,7 @@ export async function setDenBootstrapConfig(
       ...(normalized.prepared ? { prepared: normalized.prepared } : {}),
       ...(normalized.enterpriseActivation ? { enterpriseActivation: normalized.enterpriseActivation } : {}),
     });
-    
+
     applyDesktopBootstrapConfig(await resolveDenBootstrapConfigWithRuntimeApi({ ...persisted, source: "file" }));
   } else {
     applyDesktopBootstrapConfig(normalized);
@@ -1992,8 +2107,13 @@ function parseDenOrgUsableGatewayProvider(value: unknown): DenOrgUsableGatewayPr
         }];
       })
     : [];
+  const config = isRecord(value.providerConfig) ? value.providerConfig : null;
+  const configOptions = isRecord(config?.options) ? config.options : null;
+  const gatewayBaseUrl = typeof configOptions?.baseURL === "string" ? configOptions.baseURL : config?.api;
   return {
     id: value.id,
+    ...(typeof gatewayBaseUrl === "string" ? { gatewayBaseUrl } : {}),
+    ...(typeof config?.npm === "string" ? { providerNpm: config.npm } : {}),
     providerId: value.providerId,
     name: value.name,
     source: value.source,
@@ -2098,7 +2218,9 @@ function parseDenExternalMcpPreset(value: unknown): DenExternalMcpPreset | null 
     return null;
   }
 
+  const registration = mcpRegistrationStatusSchema.safeParse(value.registrationStatus);
   return {
+    ...(registration.success ? { registrationStatus: registration.data } : {}),
     presetId: value.presetId,
     displayName: value.displayName,
     description: value.description,
@@ -2678,6 +2800,8 @@ type FetchLike = (input: RequestInfo | URL, init?: RequestInit) => Promise<Respo
 type DenRequestOptions = {
   method?: string;
   cache?: RequestCache;
+  redirect?: "error";
+  cancellable?: boolean;
   token?: string | null;
   body?: unknown;
   timeoutMs?: number;
@@ -2789,6 +2913,8 @@ async function requestJsonRaw<T>(
         headers,
         body: options.body === undefined ? undefined : JSON.stringify(options.body),
         credentials: "include",
+        ...(options.redirect ? { redirect: options.redirect } : {}),
+        ...(options.cancellable ? { cancellable: true } : {}),
         ...(options.cache ? { cache: options.cache } : {}),
         ...(options.signal ? { signal: options.signal } : {}),
       },
@@ -2824,6 +2950,44 @@ async function requestJson<T>(
     throw error;
   }
   return raw.json as T;
+}
+
+async function requestBinary(
+  input: string | DenBaseUrls,
+  path: string,
+  options: DenRequestOptions = {},
+): Promise<Response> {
+  const baseUrls = typeof input === "string" ? resolveDenBaseUrls(input) : input;
+  const url = `${resolveRequestBaseUrl(baseUrls, path)}${path}`;
+  const headers: Record<string, string> = {};
+  const token = options.token?.trim() ?? "";
+  if (token) {
+    headers.Authorization = `Bearer ${token}`;
+  }
+  const organizationId = options.organizationId?.trim() ?? "";
+  if (organizationId) {
+    headers[ORG_SCOPE_HEADER] = organizationId;
+    headers[ORG_PROXY_HEADER] = organizationId;
+  }
+  const send = async (onTimeout?: () => void) => fetchWithTimeout(
+    resolveFetch(url),
+    url,
+    {
+      method: options.method ?? "GET",
+      headers,
+      credentials: "include",
+      cache: "no-store",
+      ...(options.redirect ? { redirect: options.redirect } : {}),
+      ...(options.signal ? { signal: options.signal } : {}),
+    },
+    options.timeoutMs ?? DEFAULT_DEN_TIMEOUT_MS,
+    onTimeout,
+  );
+  const response = options.unobserved ? await send() : await observeDenRequest(send);
+  if (!response.ok) {
+    throw new DenApiError(response.status, "request_failed", `Request failed with ${response.status}.`);
+  }
+  return response;
 }
 
 async function ensureActiveOrganization(
@@ -3056,6 +3220,19 @@ export function createDenClient(options: {
       return remoteDeviceListResponseSchema.parse(await requestJson<unknown>(baseUrls, "/v1/remote-devices", {
         method: "GET", token, organizationId: orgId,
       })).devices;
+    },
+
+    async listComputers(orgId: string): Promise<ListedComputer[]> {
+      return computerListResponseSchema.parse(await requestJson<unknown>(baseUrls, "/v1/computers", {
+        method: "GET", token, organizationId: orgId,
+      })).computers;
+    },
+
+    async setComputerAccess(orgId: string, computerId: string, input: ComputerAccessSetting): Promise<ListedComputer> {
+      const payload = await requestJson<{ computer: unknown }>(baseUrls, `/v1/computers/${encodeURIComponent(computerId)}/access`, {
+        method: "PUT", token, organizationId: orgId, body: input,
+      });
+      return listedComputerSchema.parse(payload?.computer);
     },
 
     async getRemoteDevice(orgId: string, deviceId: string): Promise<RemoteDeviceDetailResponse> {
@@ -3294,6 +3471,63 @@ export function createDenClient(options: {
       }
     },
 
+    async teamProviderCatalog(orgId: string): Promise<DeviceShareOptions> {
+      const response = await requestJson<unknown>(baseUrls, "/v1/inference-providers/device-share-options?catalog=shareable", {
+        token, organizationId: orgId, cache: "no-store",
+      });
+      return deviceShareOptionsSchema.parse(response);
+    },
+
+    async providerTestModels(orgId: string, providerId: string) {
+      const response = await requestJson<unknown>(baseUrls, `/v1/llm-provider-catalog/${encodeURIComponent(providerId)}`, {
+        token, organizationId: orgId, timeoutMs: 20_000,
+      });
+      const provider = isRecord(response) ? response.provider : null;
+      if (!isRecord(provider) || provider.id !== providerId || !isRecord(provider.config) || !Array.isArray(provider.models)) {
+        throw new DenApiError(502, "invalid_catalog", "Could not load models.");
+      }
+      const config = provider.config;
+      const models = provider.models.flatMap((model: unknown) => {
+        if (!isRecord(model) || typeof model.id !== "string" || !model.id || !isRecord(model.config)) return [];
+        const item = { id: model.id, name: typeof model.name === "string" && model.name ? model.name : model.id, config: model.config };
+        return canAnswerTestPrompt(item) && !gatewayModelConfigurationError(config, [item.config]) ? [item] : [];
+      });
+      return sortModelsNewestFirst(models).map(({ id, name }) => ({ id, name }));
+    },
+
+    async testTeamProvider(orgId: string, providerId: string, model: string, key: string) {
+      const result = await requestJson<unknown>(baseUrls, "/v1/inference-providers/test-connection", {
+        method: "POST", token, organizationId: orgId, timeoutMs: 45_000,
+        body: { providerId, model, credential: { kind: "api_key", secret: key } },
+      });
+      if (!isRecord(result) || result.model !== model || result.ok !== true || typeof result.status !== "number" || result.status < 200 || result.status >= 300) {
+        const code = isRecord(result) && result.ok === false && typeof result.code === "string" ? result.code : "test_failed";
+        throw new DenApiError(502, code, "The provider test did not succeed.");
+      }
+    },
+
+    async addTeamProvider(orgId: string, provider: { id: string; name: string }, key: string, access: {
+      allMembers: boolean; teamIds: string[]; memberIds: string[]; modelIds: string[] | "all";
+    }) {
+      if (access.modelIds.length === 0 || (!access.allMembers && !access.teamIds.length && !access.memberIds.length)) {
+        throw new DenApiError(400, "selection_required", "Choose who can use this provider and at least one model.");
+      }
+      const response = await requestJson<unknown>(baseUrls, "/v1/inference-providers", {
+        method: "POST", token, organizationId: orgId,
+        body: {
+          providerId: provider.id, name: provider.name, credential: { kind: "api_key", secret: key },
+          modelIds: access.modelIds === "all" ? [] : access.modelIds,
+          ...(access.allMembers ? { allMembers: true, shareFromDevice: true }
+            : { allMembers: false, teamIds: access.teamIds, memberIds: access.memberIds }),
+        },
+      });
+      const created = isRecord(response) ? response.inferenceProvider : null;
+      if (!isRecord(created) || typeof created.id !== "string" || !created.id) {
+        throw new DenApiError(502, "share_unconfirmed", "Could not confirm the new provider.");
+      }
+      return { inferenceProviderId: created.id, name: provider.name };
+    },
+
     async getDeviceShareOptions(orgId: string, providerIds: readonly string[]): Promise<DeviceShareOptions | null> {
       try {
         const payload = await requestJson<unknown>(baseUrls, `/v1/inference-providers/device-share-options?providerIds=${encodeURIComponent(providerIds.join(","))}`, {
@@ -3525,6 +3759,303 @@ export function createDenClient(options: {
       );
     },
 
+    async getPersonalAgentMemory(orgId: string, agentId: string): Promise<PersonalAgentMemory> {
+      return requestJson<PersonalAgentMemory>(baseUrls, `/v1/personal-agents/${encodeURIComponent(agentId)}/memory`, { method: "GET", token, organizationId: orgId });
+    },
+
+    async setPersonalAgentMemory(orgId: string, agentId: string, input: SetPersonalAgentMemory): Promise<PersonalAgentMemory> {
+      return requestJson<PersonalAgentMemory>(baseUrls, `/v1/personal-agents/${encodeURIComponent(agentId)}/memory`, { method: "PUT", token, organizationId: orgId, body: input });
+    },
+
+    async rememberForPersonalAgent(orgId: string, agentId: string, input: RememberForPersonalAgent): Promise<PersonalAgentMemory | PersonalAgentPendingChange> {
+      return requestJson<PersonalAgentMemory | PersonalAgentPendingChange>(baseUrls, `/v1/personal-agents/${encodeURIComponent(agentId)}/memory/notes`, { method: "POST", token, organizationId: orgId, body: input });
+    },
+
+    async listCloudCodingApprovals(orgId: string) {
+      const payload = await requestJson<unknown>(baseUrls, "/v1/cloud-coding/approvals?status=pending", { method: "GET", token, organizationId: orgId });
+      return cloudCodingPushApprovalListSchema.parse(payload).approvals;
+    },
+
+    async getCloudCodingApproval(orgId: string, approvalId: string) {
+      const payload = await requestJson<unknown>(baseUrls, `/v1/cloud-coding/approvals/${encodeURIComponent(approvalId)}`, { method: "GET", token, organizationId: orgId });
+      return cloudCodingPushApprovalSchema.parse(payload);
+    },
+
+    async decideCloudCodingApproval(orgId: string, approvalId: string, decision: CloudCodingPushDecisionInput["decision"]) {
+      const body = cloudCodingPushDecisionInputSchema.parse({ decision });
+      const payload = await requestJson<unknown>(baseUrls, `/v1/cloud-coding/approvals/${encodeURIComponent(approvalId)}/decision`, { method: "POST", token, organizationId: orgId, body });
+      return cloudCodingPushApprovalSchema.parse(payload);
+    },
+
+    async requestCloudCodingAdmin(orgId: string) {
+      const payload = await requestJson<unknown>(baseUrls, "/v1/cloud-coding/admin-requests", { method: "POST", token, organizationId: orgId });
+      if (!isRecord(payload) || payload.sent !== true) throw new Error("The request was not confirmed.");
+      return { sent: true } as const;
+    },
+
+    async getCloudCodingOverview(orgId: string) {
+      const payload = await requestJson<unknown>(baseUrls, "/v1/cloud-coding", { method: "GET", token, organizationId: orgId });
+      return cloudCodingOverviewSchema.parse(payload);
+    },
+
+    async startCloudCodingGitHubLink(orgId: string) {
+      const payload = await requestJson<unknown>(baseUrls, "/v1/cloud-coding/github/link/start", { method: "POST", token, organizationId: orgId });
+      return cloudCodingRedirectSchema.parse(payload);
+    },
+
+    async listToolApprovals(orgId: string): Promise<ToolApprovalList> {
+      return requestJson<ToolApprovalList>(baseUrls, "/v1/tool-approvals", { method: "GET", token, organizationId: orgId });
+    },
+
+    async decideToolApproval(orgId: string, approvalId: string, input: DecideToolApproval): Promise<ToolApproval> {
+      return requestJson<ToolApproval>(baseUrls, `/v1/tool-approvals/${encodeURIComponent(approvalId)}/decision`, { method: "POST", token, organizationId: orgId, body: input });
+    },
+
+    async listPersonalAgents(orgId: string): Promise<PersonalAgentList> {
+      return requestJson<PersonalAgentList>(baseUrls, "/v1/personal-agents?limit=100", { method: "GET", token, organizationId: orgId });
+    },
+
+    async createPersonalAgent(orgId: string, input: CreatePersonalAgent): Promise<PersonalAgentDetail> {
+      return requestJson<PersonalAgentDetail>(baseUrls, "/v1/personal-agents", { method: "POST", token, organizationId: orgId, body: input });
+    },
+
+    async listPersonalAgentRoutines(orgId: string, agentId: string): Promise<PersonalAgentRoutineList> {
+      return requestJson<PersonalAgentRoutineList>(
+        baseUrls,
+        `/v1/personal-agents/${encodeURIComponent(agentId)}/routines`,
+        { method: "GET", token, organizationId: orgId },
+      );
+    },
+
+    async createPersonalAgentRoutine(orgId: string, agentId: string, input: CreatePersonalAgentRoutine): Promise<AutomationDetail | PersonalAgentPendingChange> {
+      return requestJson<AutomationDetail | PersonalAgentPendingChange>(
+        baseUrls,
+        `/v1/personal-agents/${encodeURIComponent(agentId)}/routines`,
+        { method: "POST", token, organizationId: orgId, body: input },
+      );
+    },
+
+    async runPersonalAgentNow(orgId: string, agentId: string, input: RunPersonalAgentNow = {}): Promise<PersonalAgentRunResponse> {
+      return requestJson<PersonalAgentRunResponse>(
+        baseUrls,
+        `/v1/personal-agents/${encodeURIComponent(agentId)}/run`,
+        { method: "POST", token, organizationId: orgId, body: input },
+      );
+    },
+
+    async updatePersonalAgent(orgId: string, agentId: string, input: UpdatePersonalAgent): Promise<PersonalAgentDetail | PersonalAgentPendingChange> {
+      return requestJson<PersonalAgentDetail | PersonalAgentPendingChange>(baseUrls, `/v1/personal-agents/${encodeURIComponent(agentId)}`, { method: "PATCH", token, organizationId: orgId, body: input });
+    },
+
+    async archivePersonalAgent(orgId: string, agentId: string): Promise<PersonalAgentDetail> {
+      return requestJson<PersonalAgentDetail>(baseUrls, `/v1/personal-agents/${encodeURIComponent(agentId)}`, { method: "DELETE", token, organizationId: orgId });
+    },
+
+    async duplicatePersonalAgent(orgId: string, agentId: string): Promise<PersonalAgentDetail> {
+      return requestJson<PersonalAgentDetail>(baseUrls, `/v1/personal-agents/${encodeURIComponent(agentId)}/duplicate`, { method: "POST", token, organizationId: orgId });
+    },
+
+    async setPersonalAgentSharedLogin(orgId: string, agentId: string, connectionId: string, shared: boolean): Promise<PersonalAgentToolCatalog> {
+      return requestJson<PersonalAgentToolCatalog>(
+        baseUrls,
+        `/v1/personal-agents/${encodeURIComponent(agentId)}/shared-logins/${encodeURIComponent(connectionId)}`,
+        { method: "PUT", token, organizationId: orgId, body: { shared } },
+      );
+    },
+
+    async setPersonalAgentSkill(orgId: string, agentId: string, skillId: string, granted: boolean): Promise<PersonalAgentToolCatalog> {
+      return requestJson<PersonalAgentToolCatalog>(
+        baseUrls,
+        `/v1/personal-agents/${encodeURIComponent(agentId)}/skills/${encodeURIComponent(skillId)}`,
+        { method: "PUT", token, organizationId: orgId, body: { granted } },
+      );
+    },
+
+    async updatePersonalAgentRoutine(orgId: string, agentId: string, routineId: string, input: UpdatePersonalAgentRoutine): Promise<AutomationDetail | PersonalAgentPendingChange> {
+      return requestJson<AutomationDetail | PersonalAgentPendingChange>(
+        baseUrls,
+        `/v1/personal-agents/${encodeURIComponent(agentId)}/routines/${encodeURIComponent(routineId)}`,
+        { method: "PATCH", token, organizationId: orgId, body: input },
+      );
+    },
+
+    async listPersonalAgentRuns(orgId: string, agentId: string, limit = 10): Promise<PersonalAgentRunList> {
+      return requestJson<PersonalAgentRunList>(baseUrls, `/v1/personal-agents/${encodeURIComponent(agentId)}/runs?limit=${limit}`, { method: "GET", token, organizationId: orgId });
+    },
+
+    async getPersonalAgentRun(orgId: string, agentId: string, runId: string): Promise<AutomationRunReceipt> {
+      return requestJson<AutomationRunReceipt>(
+        baseUrls,
+        `/v1/personal-agents/${encodeURIComponent(agentId)}/runs/${encodeURIComponent(runId)}`,
+        { method: "GET", token, organizationId: orgId },
+      );
+    },
+
+    async listPersonalAgentShares(orgId: string, agentId: string): Promise<PersonalAgentShareList> {
+      return requestJson<PersonalAgentShareList>(baseUrls, `/v1/personal-agents/${encodeURIComponent(agentId)}/shares`, { method: "GET", token, organizationId: orgId });
+    },
+
+    async setPersonalAgentShare(orgId: string, agentId: string, memberId: string, role: PersonalAgentShareRole): Promise<PersonalAgentShareList> {
+      return requestJson<PersonalAgentShareList>(
+        baseUrls,
+        `/v1/personal-agents/${encodeURIComponent(agentId)}/shares/${encodeURIComponent(memberId)}`,
+        { method: "PUT", token, organizationId: orgId, body: { role } },
+      );
+    },
+
+    async removePersonalAgentShare(orgId: string, agentId: string, memberId: string): Promise<PersonalAgentShareList> {
+      return requestJson<PersonalAgentShareList>(
+        baseUrls,
+        `/v1/personal-agents/${encodeURIComponent(agentId)}/shares/${encodeURIComponent(memberId)}`,
+        { method: "DELETE", token, organizationId: orgId },
+      );
+    },
+
+    async getPersonalAgentChat(orgId: string, agentId: string, workspaceId: string): Promise<PersonalAgentChatResponse> {
+      return requestJson<PersonalAgentChatResponse>(
+        baseUrls,
+        `/v1/personal-agents/${encodeURIComponent(agentId)}/chat?workspaceId=${encodeURIComponent(workspaceId)}`,
+        { method: "GET", token, organizationId: orgId },
+      );
+    },
+
+    async setPersonalAgentChat(orgId: string, agentId: string, input: SetPersonalAgentChat): Promise<PersonalAgentChatResponse> {
+      return requestJson<PersonalAgentChatResponse>(baseUrls, `/v1/personal-agents/${encodeURIComponent(agentId)}/chat`, { method: "PUT", token, organizationId: orgId, body: input });
+    },
+
+    async getPersonalAgentThread(orgId: string, agentId: string, signal?: AbortSignal) {
+      const payload = await requestJson<unknown>(baseUrls, `/v1/personal-agents/${encodeURIComponent(agentId)}/standing-chat`, {
+        method: "GET", token, organizationId: orgId, signal, cache: "no-store",
+      });
+      return personalAgentStandingChatSchema.parse(payload);
+    },
+
+    async sendPersonalAgentThreadMessage(orgId: string, agentId: string, input: SendPersonalAgentChatMessage) {
+      const payload = await requestJson<unknown>(baseUrls, `/v1/personal-agents/${encodeURIComponent(agentId)}/standing-chat`, {
+        method: "POST", token, organizationId: orgId, body: input,
+      });
+      return personalAgentChatTurnResponseSchema.parse(payload);
+    },
+
+    async getPersonalAgentThreadFile(orgId: string, agentId: string, fileId: string, options?: { inline?: boolean; signal?: AbortSignal }): Promise<Response> {
+      const query = options?.inline ? "?inline=1" : "";
+      return requestBinary(
+        baseUrls,
+        `/v1/personal-agents/${encodeURIComponent(agentId)}/standing-chat/files/${encodeURIComponent(fileId)}${query}`,
+        { method: "GET", token, organizationId: orgId, signal: options?.signal, timeoutMs: 60_000 },
+      );
+    },
+
+    async getPersonalAgentThreadFilePreview(orgId: string, agentId: string, fileId: string, signal?: AbortSignal): Promise<PersonalAgentFilePreviewManifest | null> {
+      const raw = await requestJsonRaw<unknown>(
+        baseUrls,
+        `/v1/personal-agents/${encodeURIComponent(agentId)}/standing-chat/files/${encodeURIComponent(fileId)}/preview`,
+        { method: "GET", token, organizationId: orgId, signal, cache: "no-store", timeoutMs: 60_000 },
+      );
+      if (raw.status === 404) return null;
+      if (!raw.ok) throw new DenApiError(raw.status, "preview_unavailable", "The preview couldn't load.");
+      const parsed = personalAgentFilePreviewManifestSchema.safeParse(raw.json);
+      return parsed.success ? parsed.data : null;
+    },
+
+    async getPersonalAgentThreadFilePreviewPage(orgId: string, agentId: string, fileId: string, page: number, signal?: AbortSignal): Promise<Response> {
+      return requestBinary(
+        baseUrls,
+        `/v1/personal-agents/${encodeURIComponent(agentId)}/standing-chat/files/${encodeURIComponent(fileId)}/preview/${page}`,
+        { method: "GET", token, organizationId: orgId, signal, timeoutMs: 60_000 },
+      );
+    },
+
+    async openPersonalAgentThreadApp(orgId: string, agentId: string, appId: string, signal?: AbortSignal): Promise<PersonalAgentOpenAppResponse> {
+      const payload = await requestJson<unknown>(
+        baseUrls,
+        `/v1/personal-agents/${encodeURIComponent(agentId)}/standing-chat/apps/${encodeURIComponent(appId)}/open`,
+        { method: "POST", token, organizationId: orgId, signal, timeoutMs: 45_000 },
+      );
+      return personalAgentOpenAppResponseSchema.parse(payload);
+    },
+
+    async callPersonalAgentThreadApp(orgId: string, agentId: string, appId: string, input: PersonalAgentCallApp): Promise<PersonalAgentCallAppResponse> {
+      const payload = await requestJson<unknown>(
+        baseUrls,
+        `/v1/personal-agents/${encodeURIComponent(agentId)}/standing-chat/apps/${encodeURIComponent(appId)}/call`,
+        { method: "POST", token, organizationId: orgId, body: input, timeoutMs: 45_000 },
+      );
+      return personalAgentCallAppResponseSchema.parse(payload);
+    },
+
+    async openPersonalAgentThreadDesktopViewer(
+      orgId: string,
+      agentId: string,
+      input: PersonalAgentDesktopViewerRequest,
+      signal?: AbortSignal,
+    ): Promise<{ ok: true; data: PersonalAgentDesktopViewerResponse } | { ok: false; status: number; error?: string; message?: string }> {
+      const raw = await requestJsonRaw<unknown>(
+        baseUrls,
+        `/v1/personal-agents/${encodeURIComponent(agentId)}/standing-chat/desktop/viewer`,
+        { method: "POST", token, organizationId: orgId, body: input, signal, timeoutMs: 195_000 },
+      );
+      if (!raw.ok) {
+        const error = isRecord(raw.json) && typeof raw.json.error === "string" ? raw.json.error : undefined;
+        const message = getErrorMessage(raw.json, raw.status === 403 ? "Computer access is off for this agent." : "Your computer is unavailable. Try reconnecting.");
+        return { ok: false, status: raw.status, error, message };
+      }
+      const parsed = personalAgentDesktopViewerResponseSchema.safeParse(raw.json);
+      if (!parsed.success) return { ok: false, status: 502, message: "Your computer is unavailable. Try reconnecting." };
+      return { ok: true, data: parsed.data };
+    },
+
+    async runPersonalAgentThreadDesktopAction(
+      orgId: string,
+      agentId: string,
+      input: PersonalAgentDesktopActionRequest,
+    ): Promise<{ ok: true } | { ok: false; error?: string; message?: string }> {
+      const raw = await requestJsonRaw<unknown>(
+        baseUrls,
+        `/v1/personal-agents/${encodeURIComponent(agentId)}/standing-chat/desktop/action`,
+        { method: "POST", token, organizationId: orgId, body: input, timeoutMs: 195_000 },
+      );
+      if (!raw.ok) {
+        const error = isRecord(raw.json) && typeof raw.json.error === "string" ? raw.json.error : undefined;
+        return { ok: false, error, message: getErrorMessage(raw.json, "Your computer didn't respond. Try again.") };
+      }
+      return { ok: true };
+    },
+
+    async uploadPersonalAgentThreadImage(orgId: string, agentId: string, input: { name: string; mediaType: string; data: string }) {
+      return requestJson<import("@openwork/types/den/personal-agents").PersonalAgentImage>(baseUrls,
+        `/v1/personal-agents/${encodeURIComponent(agentId)}/standing-chat/images`,
+        { method: "POST", token, organizationId: orgId, body: input, timeoutMs: 120_000 });
+    },
+
+    async stopPersonalAgentThread(orgId: string, agentId: string): Promise<void> {
+      await requestJson<unknown>(
+        baseUrls,
+        `/v1/personal-agents/${encodeURIComponent(agentId)}/standing-chat/stop`,
+        { method: "POST", token, organizationId: orgId, timeoutMs: 15_000 },
+      );
+    },
+
+    async getPersonalAgentTools(orgId: string, agentId: string): Promise<PersonalAgentToolCatalog> {
+      return requestJson<PersonalAgentToolCatalog>(baseUrls, `/v1/personal-agents/${encodeURIComponent(agentId)}/tools`, { method: "GET", token, organizationId: orgId });
+    },
+
+    async listPersonalAgentRequests(orgId: string, agentId: string): Promise<PersonalAgentRequestList> {
+      return requestJson<PersonalAgentRequestList>(baseUrls, `/v1/personal-agents/${encodeURIComponent(agentId)}/requests`, { method: "GET", token, organizationId: orgId });
+    },
+
+    async createPersonalAgentChangeRequest(orgId: string, agentId: string, input: CreatePersonalAgentChangeRequest): Promise<PersonalAgentRequest> {
+      return requestJson<PersonalAgentRequest>(baseUrls, `/v1/personal-agents/${encodeURIComponent(agentId)}/requests`, { method: "POST", token, organizationId: orgId, body: input });
+    },
+
+    async decidePersonalAgentRequest(orgId: string, agentId: string, requestId: string, decision: PersonalAgentRequestDecision): Promise<PersonalAgentRequest> {
+      return requestJson<PersonalAgentRequest>(
+        baseUrls,
+        `/v1/personal-agents/${encodeURIComponent(agentId)}/requests/${encodeURIComponent(requestId)}/decision`,
+        { method: "POST", token, organizationId: orgId, body: { decision } },
+      );
+    },
+
     async getAutomationRun(orgId: string, runId: string): Promise<AutomationRunReceipt> {
       return requestJson<AutomationRunReceipt>(
         baseUrls,
@@ -3542,7 +4073,23 @@ export function createDenClient(options: {
       return payload.run;
     },
 
-    async getRemoteSessionStatus(orgId: string, input: RemoteSessionStatusRequest, options: { signal?: AbortSignal } = {}): Promise<RemoteSessionStatusResult> {
+    async startRegisteredSession(
+      orgId: string,
+      { computerId, prompt, idempotencyKey }: { computerId: string; prompt: string; idempotencyKey: string },
+    ): Promise<{ commandId: string; computerId: string; workspaceId: string | null; target: "registered"; state: "queued" }> {
+      const receipt = await requestJson<unknown>(baseUrls, "/v1/remote-sessions/registered", {
+        method: "POST", token, organizationId: orgId, body: { computerId, prompt, idempotencyKey },
+        timeoutMs: 35_000, redirect: "error",
+      });
+      if (!isRecord(receipt) || receipt.target !== "registered" || receipt.state !== "queued" || receipt.computerId !== computerId
+        || typeof receipt.commandId !== "string" || !receipt.commandId || receipt.commandId !== receipt.commandId.trim()
+        || (receipt.workspaceId !== null && (typeof receipt.workspaceId !== "string" || !receipt.workspaceId || receipt.workspaceId !== receipt.workspaceId.trim()))) {
+        throw new DenApiError(502, "unconfirmed_registered_session", "Couldn’t confirm the task on the selected computer. Try again.");
+      }
+      return { commandId: receipt.commandId, computerId, workspaceId: receipt.workspaceId, target: receipt.target, state: receipt.state };
+    },
+
+    async getRemoteSessionStatus(orgId: string, input: RemoteSessionStatusRequest & { cloudChat?: true }, options: { signal?: AbortSignal } = {}): Promise<RemoteSessionStatusResult> {
       const payload = await requestJson<unknown>(baseUrls, "/v1/remote-sessions/status", {
         method: "POST", token, organizationId: orgId, body: input, signal: options.signal,
         timeoutMs: (input.waitMs ?? 0) + DEFAULT_DEN_TIMEOUT_MS,
@@ -3551,9 +4098,98 @@ export function createDenClient(options: {
     },
 
     async remoteSessionAction(orgId: string, action: "read" | "send" | "stop" | "answer", input: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+      const sendsCloudFiles = action === "send" && input.cloudChat === true && Array.isArray(input.files) && input.files.length > 0;
+      if (sendsCloudFiles) signal?.throwIfAborted();
       return requestJson<unknown>(baseUrls, `/v1/remote-sessions/${action}`, {
-        method: "POST", token, organizationId: orgId, body: input, timeoutMs: 35_000, signal,
+        method: "POST", token, organizationId: orgId, body: input, signal,
+        timeoutMs: sendsCloudFiles ? CLOUD_CHAT_FILE_TRANSFER_TIMEOUT_MS : 35_000,
+        ...(sendsCloudFiles ? { redirect: "error", cache: "no-store", cancellable: true } : {}),
       });
+    },
+
+    async getCloudChatComposer(orgId: string, signal?: AbortSignal) {
+      const payload = await requestJson<unknown>(baseUrls, "/v1/cloud/chats/composer", {
+        method: "GET", token, organizationId: orgId, signal, cache: "no-store", redirect: "error",
+      });
+      return cloudChatComposerSchema.parse(payload);
+    },
+
+    async downloadCloudChatFile(orgId: string, sessionId: string, messageId: string, index: number, signal?: AbortSignal): Promise<Blob> {
+      if (!sessionId || !messageId || sessionId === "." || sessionId === ".." || messageId === "." || messageId === ".."
+        || !Number.isSafeInteger(index) || index < 0) {
+        throw new DenApiError(400, "invalid_cloud_chat_file", "This attachment couldn’t be found.");
+      }
+      signal?.throwIfAborted();
+      const response = await requestBinary(
+        baseUrls,
+        `/v1/cloud/chats/${encodeURIComponent(sessionId)}/messages/${encodeURIComponent(messageId)}/files/${index}`,
+        { method: "GET", token, organizationId: orgId, signal, redirect: "error", timeoutMs: CLOUD_CHAT_FILE_TRANSFER_TIMEOUT_MS },
+      );
+      const blob = await response.blob();
+      signal?.throwIfAborted();
+      return blob;
+    },
+
+    async listCloudChats(orgId: string, cursor?: string, signal?: AbortSignal) {
+      const query = cursor ? `?cursor=${encodeURIComponent(cursor)}` : "";
+      const payload = await requestJson<unknown>(baseUrls, `/v1/cloud/chats${query}`, {
+        method: "GET", token, organizationId: orgId, signal, cache: "no-store", timeoutMs: 35_000,
+      });
+      return cloudChatListSchema.parse(payload);
+    },
+
+    async createCloudChat(orgId: string, input: CloudChat, signal?: AbortSignal) {
+      const payload = await requestJson<unknown>(baseUrls, "/v1/cloud/chats", {
+        method: "POST", token, organizationId: orgId, body: input, signal, timeoutMs: 35_000,
+      });
+      return cloudChatSchema.parse(payload);
+    },
+
+    async listCloudChatComputers(orgId: string, signal?: AbortSignal) {
+      const payload = await requestJson<unknown>(baseUrls, "/v1/cloud/chats/computers", {
+        method: "GET", token, organizationId: orgId, signal, cache: "no-store",
+      });
+      return cloudChatComputersSchema.parse(payload);
+    },
+
+    async getCloudChatRuns(orgId: string, sessionId: string, signal?: AbortSignal): Promise<CloudChatRuns> {
+      const payload = await requestJson<unknown>(baseUrls, `/v1/cloud/chats/${encodeURIComponent(sessionId)}/runs`, {
+        method: "GET", token, organizationId: orgId, signal, cache: "no-store",
+      });
+      return cloudChatRunsSchema.parse(payload);
+    },
+
+    async getCloudChatLiveReply(orgId: string, sessionId: string, cursor: string, signal?: AbortSignal): Promise<CloudChatLiveReply> {
+      const id = cloudChatSessionIdSchema.parse(sessionId);
+      const position = cloudChatLiveCursorSchema.parse(cursor);
+      signal?.throwIfAborted();
+      const payload = await requestJson<unknown>(baseUrls, `/v1/cloud/chats/${encodeURIComponent(id)}/live?cursor=${encodeURIComponent(position)}`, {
+        method: "GET", token, organizationId: orgId, signal, cache: "no-store", redirect: "error",
+        timeoutMs: CLOUD_CHAT_LIVE_HOLD_MS + DEFAULT_DEN_TIMEOUT_MS,
+      });
+      signal?.throwIfAborted();
+      return cloudChatLiveReplySchema.parse(payload);
+    },
+
+    async getCloudChatBinding(orgId: string, sessionId: string, signal?: AbortSignal) {
+      const payload = await requestJson<unknown>(baseUrls, `/v1/cloud/chats/${encodeURIComponent(sessionId)}/computer`, {
+        method: "GET", token, organizationId: orgId, signal, cache: "no-store",
+      });
+      return cloudChatBindingSchema.parse(payload);
+    },
+
+    async setCloudChatBinding(orgId: string, sessionId: string, input: { computerId: string | null; revision: string | null }, signal?: AbortSignal) {
+      const payload = await requestJson<unknown>(baseUrls, `/v1/cloud/chats/${encodeURIComponent(sessionId)}/computer`, {
+        method: "PUT", token, organizationId: orgId, body: input, signal,
+      });
+      return cloudChatBindingSchema.parse(payload);
+    },
+
+    async listMemberSessions(orgId: string, signal?: AbortSignal): Promise<MemberSessionListResponse> {
+      const payload = await requestJson<unknown>(baseUrls, "/v1/sessions", {
+        method: "GET", token, organizationId: orgId, signal, cache: "no-store",
+      });
+      return memberSessionListResponseSchema.parse(payload);
     },
 
     async getBoundRemoteSessions(
@@ -3654,6 +4290,23 @@ export function createDenClient(options: {
       return memberSandboxStatusSchema.parse(payload).state;
     },
 
+    async listMyNotifications(orgId: string): Promise<Notification[]> {
+      const payload = await requestJson<unknown>(baseUrls, "/v1/notifications?limit=20", { method: "GET", token, organizationId: orgId });
+      return notificationListSchema.parse(payload).notifications;
+    },
+
+    async claimDesktopNotification(orgId: string, notificationId: string): Promise<boolean> {
+      const payload = await requestJson<unknown>(baseUrls, `/v1/notifications/${encodeURIComponent(notificationId)}/desktop-claim`, { method: "POST", token, organizationId: orgId });
+      return claimNotificationResponseSchema.parse(payload).claimed;
+    },
+
+    async getOrgDeployment(orgId: string): Promise<"cloud" | "self_hosted" | null> {
+      const payload = await requestJson<unknown>(baseUrls, "/v1/org", { method: "GET", token, organizationId: orgId });
+      const capabilities = isRecord(payload) && isRecord(payload.deploymentCapabilities) ? payload.deploymentCapabilities : null;
+      const deployment = capabilities?.deployment;
+      return deployment === "cloud" || deployment === "self_hosted" ? deployment : null;
+    },
+
     async getOrgFeatures(orgId: string): Promise<Record<string, boolean>> {
       const payload = await requestJson<unknown>(baseUrls, "/v1/org", { method: "GET", token, organizationId: orgId });
       const features = isRecord(payload) && isRecord(payload.features) ? payload.features : {};
@@ -3686,6 +4339,24 @@ export function createDenClient(options: {
       const connections = getDenExternalMcpConnections(payload);
       verifyInventory(payload, "connections", connections.length);
       return connections;
+    },
+
+    async listConnectorAccessRequests(orgId: string) {
+      try {
+        return await listAllConnectorRequests(cursor => requestJson<unknown>(baseUrls,
+          `/v1/mcp-connections/access-requests${cursor ? `?cursor=${encodeURIComponent(cursor)}` : ""}`,
+          { method: "GET", token, organizationId: orgId }));
+      } catch (error) {
+        if (error instanceof DenApiError && error.status === 404) return null;
+        throw error;
+      }
+    },
+
+    async requestConnectorAccess(orgId: string, input: { presetId: string; name: string }) {
+      const result = await requestJson<unknown>(baseUrls, "/v1/mcp-connections/access-requests", {
+        method: "POST", token, organizationId: orgId, body: input,
+      });
+      return connectorAccessRequestResponseSchema.parse(result).item;
     },
 
     async listMcpConnectionPresets(orgId: string): Promise<DenExternalMcpPreset[]> {
@@ -3992,6 +4663,42 @@ export function createDenClient(options: {
         `/v1/plugins/${encodeURIComponent(pluginId)}/access/${encodeURIComponent(grantId)}`,
         { method: "DELETE", token, organizationId: orgId },
       );
+    },
+
+    async getBuiltMcpAppPublicSharing(orgId: string, appId: string): Promise<DenBuiltMcpAppPublicSharing> {
+      const payload = await requestJson<unknown>(
+        baseUrls,
+        `/v1/mcp-apps/${encodeURIComponent(appId)}/public-sharing`,
+        { method: "GET", token, organizationId: orgId, cache: "no-store" },
+      );
+      return parseBuiltMcpAppPublicSharing(payload);
+    },
+
+    async getBuiltMcpAppShareLink(orgId: string, appId: string): Promise<{ url: string }> {
+      const payload = await requestJson<unknown>(
+        baseUrls,
+        `/v1/mcp-apps/${encodeURIComponent(appId)}/share-link`,
+        { method: "GET", token, organizationId: orgId, cache: "no-store" },
+      );
+      if (!isRecord(payload) || typeof payload.url !== "string" || !URL.canParse(payload.url)) {
+        throw new Error("Invalid artifact share link response.");
+      }
+      const { protocol } = new URL(payload.url);
+      if (protocol !== "https:" && protocol !== "http:") throw new Error("Invalid artifact share link response.");
+      return { url: payload.url };
+    },
+
+    async setBuiltMcpAppPublicSharing(
+      orgId: string,
+      appId: string,
+      body: { public: boolean; expectedRevisionId: string },
+    ): Promise<DenBuiltMcpAppPublicSharing> {
+      const payload = await requestJson<unknown>(
+        baseUrls,
+        `/v1/mcp-apps/${encodeURIComponent(appId)}/public-sharing`,
+        { method: "PUT", token, organizationId: orgId, body },
+      );
+      return parseBuiltMcpAppPublicSharing(payload);
     },
 
     async deleteBuiltMcpApp(orgId: string, appId: string): Promise<void> {

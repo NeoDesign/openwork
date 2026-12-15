@@ -46,6 +46,7 @@ import type {
   NukeManifestPreview,
   NukeOptions,
   NukeReceipt,
+  UpdaterEnvironment,
   WorkspaceList,
 } from "./desktop-types";
 import type {
@@ -101,16 +102,27 @@ declare global {
       select: (id: string) => Promise<unknown>;
     };
     __OPENWORK_ELECTRON__?: {
+      analytics?: {
+        launchId: string | null;
+        configure: (config: { host: string; key: string; distinctId: string } | null) => void;
+        enqueue: (event: string, properties: Record<string, string | number | boolean | null>) => false | Promise<boolean>;
+        flush: () => void;
+      };
       invokeDesktop?: <C extends DesktopCommandName>(
         command: C,
         ...args: DesktopCommandArgs<C>
       ) => Promise<DesktopCommandResult<C>>;
+      windowInView?: {
+        get?: () => boolean;
+        onChange?: (callback: (inView: boolean) => void) => () => void;
+      };
       sessionPins?: {
         read: () => { ok: true; pins: string[] | null } | { ok: false; error: string };
         update: (change: { previous: string[]; next: string[] }) => { ok: true; pins: string[] } | { ok: false; error: string };
       };
       computer?: {
         onRequest?: (callback: (payload: { sessionId: string; request: ComputerRequest | null }) => void) => () => void;
+        onPrivateValues?: (callback: (payload: { sessionId: string }) => void) => () => void;
       };
       dictation?: {
         onEvent?: (callback: (payload: SpeechDictationEvent) => void) => () => void;
@@ -176,14 +188,26 @@ declare global {
           channel: "stable" | "alpha";
           feedUrl: string;
           currentVersion: string;
+          managed?: boolean;
+          pending?: boolean;
+          policySource?: "device" | "den" | null;
         }>;
         setChannel?: (channel: "stable" | "alpha") => Promise<{
           channel: "stable" | "alpha";
           feedUrl: string;
           currentVersion: string;
+          managed?: boolean;
+          pending?: boolean;
+          policySource?: "device" | "den" | null;
         }>;
         check?: (channel?: "stable" | "alpha", targetVersion?: string, options?: { preserveStaged?: boolean }) => Promise<{
           available: boolean;
+          unsupportedOs?: boolean;
+          minimumSystemVersion?: string | null;
+          minimumMacOSVersion?: string | null;
+          managed?: boolean;
+          pending?: boolean;
+          policySource?: "device" | "den" | null;
           currentVersion?: string;
           totalBytes?: number | null;
           stagedVersion?: string | null;
@@ -194,8 +218,8 @@ declare global {
           feedUrl?: string;
           reason?: string;
         }>;
-        download?: () => Promise<{ ok: boolean; reason?: string }>;
-        installAndRestart?: () => Promise<{ ok: boolean; reason?: string }>;
+        download?: () => Promise<{ ok: boolean; managed?: boolean; pending?: boolean; policySource?: UpdaterEnvironment["policySource"]; reason?: string; unsupportedOs?: boolean }>;
+        installAndRestart?: () => Promise<{ ok: boolean; managed?: boolean; pending?: boolean; policySource?: UpdaterEnvironment["policySource"]; reason?: string; unsupportedOs?: boolean }>;
       };
       recovery?: {
         recordHealthy?: () => Promise<unknown>;
@@ -237,7 +261,6 @@ declare global {
         closeSessionTabs?: (sessionId: string) => Promise<string[]>;
         selectTab?: (tabId: string) => Promise<string>;
         reorderTabs?: (tabIds: string[]) => Promise<BrowserPanelTab[]>;
-        taskControl?: (tabId: string, action: "pause" | "resume") => Promise<void>;
         listTabs?: () => Promise<BrowserPanelTab[]>;
         setProxy?: (proxy?: string | null) => Promise<BrowserProxyState>;
         getProxy?: () => Promise<BrowserProxyState>;
@@ -390,26 +413,24 @@ async function desktopFetchThroughMain(
   init?: DesktopFetchRequestInit,
   options: DesktopFetchMainOptions = {},
 ): Promise<Response> {
-  let url: string;
-  let method: string | undefined;
-  let headers: Record<string, string> | undefined;
-  let body: string | undefined;
+  const request = input instanceof Request ? input : undefined;
+  const url = request?.url ?? input.toString();
+  const method = init?.method ?? request?.method;
+  const headersSource = init?.headers ?? request?.headers;
+  let headers = headersSource ? Object.fromEntries(new Headers(headersSource).entries()) : undefined;
+  let body: DesktopFetchInit["body"];
 
-  if (typeof Request !== "undefined" && input instanceof Request) {
-    url = input.url;
-    method = init?.method ?? input.method;
-    const headersSource = init?.headers ? new Headers(init.headers) : input.headers;
-    headers = Object.fromEntries(headersSource.entries());
-    if (typeof init?.body === "string") {
-      body = init.body;
-    } else if (input.body) {
-      body = await input.clone().text();
+  if (typeof init?.body === "string") {
+    body = init.body;
+  } else if (init?.body != null) {
+    const requestWithEncodedBody = new Request(url, { method, body: init.body });
+    const generatedContentType = requestWithEncodedBody.headers.get("content-type");
+    if (headers?.["content-type"] === undefined && generatedContentType !== null) {
+      headers = { ...headers, "content-type": generatedContentType };
     }
-  } else {
-    url = typeof input === "string" ? input : input.toString();
-    method = init?.method;
-    headers = init?.headers ? Object.fromEntries(new Headers(init.headers).entries()) : undefined;
-    body = typeof init?.body === "string" ? init.body : undefined;
+    body = new Uint8Array(await requestWithEncodedBody.arrayBuffer());
+  } else if (request?.body) {
+    body = new Uint8Array(await request.clone().arrayBuffer());
   }
 
   const diagnosticsDeadlineAtMs = options.agentContextDiagnosticsDeadlineAtMs;
@@ -419,11 +440,11 @@ async function desktopFetchThroughMain(
     || isPermissionReplyRequest(url, { method: requestMethod })
     || init?.cancellable === true;
   const signal = cancellable && diagnosticsDeadlineAtMs === undefined
-    ? init?.signal === undefined ? (input instanceof Request ? input.signal : undefined) : init.signal
+    ? init?.signal === undefined ? request?.signal : init.signal
     : undefined;
   const transferId = signal ? desktopTransferId() : undefined;
   const fetchInit: DesktopFetchInit = {
-    ...((init?.redirect ?? (input instanceof Request ? input.redirect : undefined)) === "error"
+    ...((init?.redirect ?? request?.redirect) === "error"
       ? { redirect: "error" satisfies RequestRedirect }
       : {}),
     cancellable,
@@ -675,6 +696,7 @@ const {
   debugDesktopBootstrapConfig,
   clearDesktopBootstrapConfig,
   setDesktopBootstrapConfig,
+  resolveEnterpriseActivationTarget,
   connectLinkVerify,
   connectLinkAccept,
   nukeOpenworkAndOpencodeConfigPreview,
@@ -717,6 +739,7 @@ export {
   debugDesktopBootstrapConfig,
   clearDesktopBootstrapConfig,
   setDesktopBootstrapConfig,
+  resolveEnterpriseActivationTarget,
   connectLinkVerify,
   connectLinkAccept,
   nukeOpenworkAndOpencodeConfigPreview,

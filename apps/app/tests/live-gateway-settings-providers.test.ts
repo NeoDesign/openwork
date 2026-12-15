@@ -52,6 +52,7 @@ const memberOnly: LiveGatewayProvider = {
 const mixed: LiveGatewayProvider = {
   ...ready,
   id: "ipr_mixed",
+  providerId: " bedrock ",
   name: "Bedrock",
   authorizationRequests: [{ credentialSetId: `gcs_${pendingSet}`, name: "Personal", authUrl: "https://den.example.test/auth", models: [model(pendingSet)] }],
 };
@@ -77,12 +78,13 @@ describe("Settings lists Gateway providers under live provider sync", () => {
 
   test("pending member sign-ins become Connect rows like the server sync's skips", () => {
     expect(resolveLiveGatewayConnectProviders([ready, memberOnly, mixed, missing])).toEqual([
-      { cloudProviderId: "ipr_member", providerId: "ipr_member", name: "OpenAI", authUrl: null },
+      { cloudProviderId: "ipr_member", providerId: "ipr_member", sourceProviderId: "openai", name: "OpenAI", authUrl: null },
       {
         cloudProviderId: "ipr_mixed",
         credentialSetId: `gcs_${pendingSet}`,
         models: [model(pendingSet)],
         providerId: "ipr_mixed",
+        sourceProviderId: "bedrock",
         name: "Bedrock / Personal",
         authUrl: null,
       },
@@ -153,13 +155,14 @@ describe("listOrgUsableGatewayProviders", () => {
 
   test("reads the member's usable providers and drops only malformed rows and models", async () => {
     const requests = await withFetch(() => Response.json({ inferenceProviders: [
-      { ...ready, source: "openwork_gateway", models: [model(readySet), { id: "not-a-gateway-model" }], authorizationRequests: [{ credentialSetId: "bad", name: "x", authUrl: "y" }] },
+      { ...ready, source: "openwork_gateway", providerConfig: { options: { baseURL: "https://gateway.example.invalid/api/v1/providers/ipr_ready" } }, models: [model(readySet), { id: "not-a-gateway-model" }], authorizationRequests: [{ credentialSetId: "bad", name: "x", authUrl: "y" }] },
       { ...mixed, source: "openwork_gateway" },
       { id: "lpr_legacy", providerId: "x", name: "Legacy", source: "openwork_gateway", credentialStatus: "ready" },
       { ...memberOnly, source: "custom" },
     ] }), async (client) => {
       const providers = await client.listOrgUsableGatewayProviders("org-a");
       expect(providers.map((provider) => provider.id)).toEqual(["ipr_ready", "ipr_mixed"]);
+      expect(providers[0]?.gatewayBaseUrl).toBe("https://gateway.example.invalid/api/v1/providers/ipr_ready");
       expect(providers[0]?.models.map((entry) => entry.id)).toEqual([model(readySet).id]);
       expect(providers[0]?.authorizationRequests).toEqual([]);
       expect(providers[1]?.authorizationRequests[0]?.models?.map((entry) => entry.id)).toEqual([model(pendingSet).id]);

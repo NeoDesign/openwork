@@ -89,7 +89,7 @@ remain separate qualification requirements.
 
 Preparation and smoke never publish or change installer defaults. Promotion still
 requires exact-byte real-cloud fresh-install **and** approved-Update review, the
-dedicated non-self-review approval environment, explicit opt-in and serialized
+dedicated approval environment, explicit opt-in and serialized
 expected-current checks. An existing immutable installer version cannot be reused
 with different bundle bytes: if an older two-image candidate was already published
 under that version, stop and obtain a separately approved new release version;
@@ -229,6 +229,19 @@ an explicit snapshot and allows API URL/target configuration. **Both providers
 execute computers in their cloud, outside the customer's AWS account.**
 Slack processing does not create a Slack app or complete OAuth: the customer
 still configures the app and connection in the installed Den.
+
+The Daytona API URL and target are empty unless Daytona computers are selected;
+the runner then falls back to Daytona's public endpoint and `us`. With the
+computer provider `off` nothing in the deployment refers to Daytona.
+
+### Outbound email
+
+`EmailFrom`, `SmtpHost`, `SmtpPort`, `SmtpSecure` and
+`SmtpCredentialsSecretArn` are empty by default, which leaves mail off. The
+credential is a customer-created Secrets Manager secret in the same account and
+region with JSON keys `username` and `password`; the root passes it to the
+platform module as `extra_secrets` references, so ECS reads it at task start
+and no password enters Terraform state or the installer's parameters.
 
 Enabling a provider is infrastructure configuration, not a member permission
 grant. Use the installed Den's normal operator controls for intended members'

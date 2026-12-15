@@ -5,10 +5,12 @@ import {
   MemberTable, TeamTable, TeamMemberTable,
 } from "@openwork-ee/den-db"
 import { isDenTypeId } from "@openwork-ee/utils/typeid"
-import { createGatewayModelAlias, parseGatewayModelAlias } from "@openwork-ee/gateway-catalog"
+import { createGatewayModelAlias, parseGatewayModelAlias, isTrueFoundryProviderId, publicTrueFoundryModelConfig } from "@openwork-ee/gateway-catalog"
 import type { GatewaySelectionConflict, GatewayUsableModel } from "@openwork/types/den/gateway"
 import { AUTO_ROUTER_PROVIDER_ID, autoRouterModelId, autoRouterModelName } from "@openwork/types/den/auto-router"
 import type { GatewayContext } from "./middleware/gateway-auth.js"
+import { ssoModelSignInEnabled } from "./features.js"
+import { gatewayLog } from "./log.js"
 
 export type GatewayAccessScope = GatewayContext & { gatewayProviderId: typeof GatewayProviderTable.$inferSelect.id }
 export type GatewayAccessRow = {
@@ -24,11 +26,19 @@ export type LoadMemberGatewayAccess = (scope: GatewayContext) => Promise<Gateway
 type AccessDb = Pick<typeof import("./db.js").db, "select">
 
 export async function loadGatewayAccess(scope: GatewayAccessScope, executor: AccessDb): Promise<GatewayAccessRow[]> {
-  return gatewayAccessQuery(scope, executor)
+  return withoutDisabledSignIn(scope.organizationId, await gatewayAccessQuery(scope, executor))
 }
 
 export async function loadMemberGatewayAccess(scope: GatewayContext, executor: AccessDb): Promise<GatewayMemberAccessRow[]> {
-  return gatewayAccessQuery({ ...scope, gatewayProviderId: undefined }, executor)
+  return withoutDisabledSignIn(scope.organizationId, await gatewayAccessQuery({ ...scope, gatewayProviderId: undefined }, executor))
+}
+
+export async function withoutDisabledSignIn<T extends { provider: GatewayAccessProvider }>(organizationId: string, rows: T[], enabled = ssoModelSignInEnabled): Promise<T[]> {
+  if (!rows.some((row) => row.provider.litellmKeySource === "oidc")) return rows
+  if (await enabled(organizationId)) return rows
+  const kept = rows.filter((row) => row.provider.litellmKeySource !== "oidc")
+  gatewayLog.info("gateway_sso_sign_in_rows_hidden", { organization_id: organizationId, hidden: rows.length - kept.length, reason: "feature_disabled" })
+  return kept
 }
 
 export const loadMemberGatewayAccessFromDb: LoadMemberGatewayAccess = async (scope) => loadMemberGatewayAccess(scope, (await import("./db.js")).db)
@@ -141,7 +151,7 @@ export function selectGatewayGrant(rows: GatewayAccessRow[], requestedModel: str
   return { kind: "selected", selection: { row, requestedModel, upstreamModel: requestedModel === null ? null : row.model?.model_id ?? null } }
 }
 
-export function accessibleGatewayModels(rows: GatewayAccessRow[]) {
+export function accessibleGatewayModels(rows: GatewayAccessRow[], providerId?: string) {
   const models = new Map<string, GatewayUsableModel & { object: "model"; created: number; owned_by: string }>()
   for (const row of rows) {
     if (!row.model) continue
@@ -149,7 +159,7 @@ export function accessibleGatewayModels(rows: GatewayAccessRow[]) {
     const name = `${row.model.name} (${row.group.name} / ${row.credentialSet.name})`
     models.set(id, { id, object: "model", created: 0, owned_by: row.model.gateway_provider_id,
       name, upstreamModelId: row.model.model_id,
-      config: { ...row.model.model_config, id, name },
+      config: { ...(providerId && isTrueFoundryProviderId(providerId) ? publicTrueFoundryModelConfig(row.model.model_config) : row.model.model_config), id, name },
       modelGroupId: row.group.id, modelGroupName: row.group.name, credentialSetId: row.credentialSet.id, credentialSetName: row.credentialSet.name })
   }
   return [...models.values()].sort((a, b) => a.id.localeCompare(b.id))

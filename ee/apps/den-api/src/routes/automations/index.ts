@@ -4,6 +4,7 @@ import { z } from "zod"
 import {
   AUTOMATION_MODEL_ATTENTION_CAPABILITY,
   AUTOMATION_MODEL_ATTENTION_CAPABILITY_HEADER,
+  AUTOMATION_SCHEDULE_KINDS,
   AUTOMATION_SCHEDULE_KINDS_HEADER,
   automationDesktopRunnerAssignmentSchema,
   automationDesktopRunnerPresenceSchema,
@@ -38,7 +39,7 @@ import {
   type OrganizationContextVariables,
 } from "../../middleware/index.js"
 import type { AuthContextVariables } from "../../session.js"
-import { invalidRequestSchema, jsonResponse, notFoundSchema, unauthorizedSchema } from "../../openapi.js"
+import { denTypeIdSchema, invalidRequestSchema, jsonResponse, notFoundSchema, unauthorizedSchema } from "../../openapi.js"
 import { requireFeature } from "../../features.js"
 import { hasPermission } from "../org/shared.js"
 import { getAutomationSharing, replaceAutomationSharing, listSharedAutomations, SHARED_AUTOMATION_PAGE_MAX } from "../../automations/sharing.js"
@@ -57,6 +58,7 @@ const paginationSchema = z.object({
   cursor: z.string().min(1).max(160).optional(),
   limit: z.coerce.number().int().min(1).max(100).optional(),
 })
+const automationListQuerySchema = paginationSchema.extend({ cursor: denTypeIdSchema("automation").optional() })
 const runListSchema = z.object({ items: z.array(automationRunSchema), nextCursor: z.string().nullable() }).meta({ ref: "AutomationRunList" })
 const runResponseSchema = z.object({ run: automationRunSchema }).meta({ ref: "AutomationRunResponse" })
 const runnerClaimResponseSchema = z.object({ assignment: automationDesktopRunnerAssignmentSchema.nullable() })
@@ -81,11 +83,12 @@ function scope(c: {
   return {
     organizationId: context.organization.id,
     ownerMemberId: context.currentMember.id,
+    userId: context.currentMember.userId,
     modelAttentionCapable,
     readableScheduleKinds: readableAutomationScheduleKinds({
       scheduleKindsHeader: c.req.header(AUTOMATION_SCHEDULE_KINDS_HEADER),
       firstPartyDesktop: modelAttentionCapable,
-    }),
+    }) ?? new Set(AUTOMATION_SCHEDULE_KINDS),
   }
 }
 
@@ -120,6 +123,9 @@ function failure(error: unknown): { status: 400 | 403 | 404 | 409; body: { error
   if (error.message === "automation_once_time_in_past") {
     return { status: 400, body: { error: error.message, message: "That time has already passed. Choose a future time for this Automation." } }
   }
+  if (error.message === "automation_runtime_cloud_agent_only") {
+    return { status: 400, body: { error: error.message } }
+  }
   if (error.message === "automation_action_target_mismatch") {
     return { status: 400, body: { error: "automation_action_target_mismatch", message: "This Automation runs only in OpenWork Cloud." } }
   }
@@ -134,6 +140,9 @@ function failure(error: unknown): { status: 400 | 403 | 404 | 409; body: { error
   }
   if (error.message === "automation_saved_script_forbidden") {
     return { status: 403, body: { error: error.message, message: "The Automation owner does not have access to this Workflow." } }
+  }
+  if (error.message === "automation_not_active") {
+    return { status: 409, body: { error: error.message, message: "This Automation is no longer available to run. Refresh it and try again." } }
   }
   if (error.message === "automation_owner_inactive") {
     return { status: 409, body: { error: error.message, message: "The Automation owner is no longer an active organization member." } }
@@ -150,11 +159,24 @@ function failure(error: unknown): { status: 400 | 403 | 404 | 409; body: { error
   if (error.message === "automation_cloud_worker_required") {
     return { status: 409, body: { error: error.message, message: "Set up OpenWork Cloud before creating a Cloud Automation." } }
   }
+  if (error.message === "personal_agent_routine_cloud_agent_only") {
+    return { status: 400, body: { error: error.message, message: "This Automation is a routine of an agent. It runs as an agent in OpenWork Cloud, where the agent's brief and tool limits apply." } }
+  }
+  if (error.message === "personal_agent_routine_not_shareable") {
+    return { status: 400, body: { error: error.message, message: "This routine cannot be shared on its own. Share its agent instead." } }
+  }
+  if (error.message === "personal_agent_routine_instructions_too_long") {
+    return { status: 400, body: { error: error.message, message: "A routine's instructions can be at most 60,000 characters, so they fit in a run together with the agent's brief." } }
+  }
+  if (error.message === "personal_agent_archived") {
+    return { status: 409, body: { error: error.message, message: "This routine's agent was archived, so the routine cannot run." } }
+  }
   if (["owner_membership_lost", "model_access_lost", "provider_unavailable"].includes(error.name)) {
     return { status: 409, body: { error: error.name, message: error.message } }
   }
   return null
 }
+export { failure as automationRouteFailure }
 
 const routeDescription = [
   "Den schedules Automations and keeps durable run history.",
@@ -196,7 +218,7 @@ export function registerAutomationRoutes<T extends { Variables: RouteVariables }
       description: "Only the owner can see or change sharing. Sharing exposes the definition, never runs or results, and never lets someone run or edit your Automation.",
       responses: { 200: jsonResponse("Sharing audience.", automationSharingSchema), 404: jsonResponse("Not found or sharing disabled.", notFoundSchema) },
     }),
-    orgMemberRoute(), requireFeature("automationSharing"), paramValidator(idParamsSchema),
+    orgMemberRoute(), paramValidator(idParamsSchema),
     async (c) => {
       try { return c.json(await getAutomationSharing(scope(c), c.req.valid("param").id)) }
       catch (error) {
@@ -219,7 +241,7 @@ export function registerAutomationRoutes<T extends { Variables: RouteVariables }
         404: jsonResponse("Not found or sharing disabled.", notFoundSchema),
       },
     }),
-    orgMemberRoute(), requireFeature("automationSharing"), paramValidator(idParamsSchema), jsonValidator(updateAutomationSharingSchema),
+    orgMemberRoute(), paramValidator(idParamsSchema), jsonValidator(updateAutomationSharingSchema),
     async (c) => {
       try {
         const id = c.req.valid("param").id
@@ -248,7 +270,7 @@ export function registerAutomationRoutes<T extends { Variables: RouteVariables }
         404: jsonResponse("Sharing disabled.", notFoundSchema),
       },
     }),
-    orgMemberRoute(), requireFeature("automationSharing"), queryValidator(listSharedAutomationsQuerySchema),
+    orgMemberRoute(), queryValidator(listSharedAutomationsQuerySchema),
     async (c) => c.json(await listSharedAutomations(scope(c), c.req.valid("query"))),
   )
   app.post(
@@ -265,7 +287,7 @@ export function registerAutomationRoutes<T extends { Variables: RouteVariables }
         409: jsonResponse("Runtime or model access unavailable.", invalidRequestSchema),
       },
     }),
-    orgMemberRoute(), requireFeature("automationSharing"), paramValidator(idParamsSchema), jsonValidator(copySharedAutomationSchema),
+    orgMemberRoute(), paramValidator(idParamsSchema), jsonValidator(copySharedAutomationSchema),
     async (c) => {
       try { return c.json(await service.copyShared(scope(c), c.req.valid("param").id, c.req.valid("json")), 201) }
       catch (error) {
@@ -426,9 +448,13 @@ export function registerAutomationRoutes<T extends { Variables: RouteVariables }
     describeMcpRoute({
       tags: ["Automations"], operationId: "listAutomations", "x-mcp": true,
       summary: "List Automations", description: routeDescription,
-      responses: { 200: jsonResponse("Automations returned.", automationListSchema), 401: jsonResponse("Sign-in required.", unauthorizedSchema) },
+      responses: {
+        200: jsonResponse("Automations returned.", automationListSchema),
+        400: jsonResponse("Invalid cursor or limit.", invalidRequestSchema),
+        401: jsonResponse("Sign-in required.", unauthorizedSchema),
+      },
     }),
-    orgMemberRoute(), queryValidator(paginationSchema),
+    orgMemberRoute(), queryValidator(automationListQuerySchema),
     async (c) => c.json(await service.list(scope(c), c.req.valid("query"))),
   )
 
@@ -538,6 +564,7 @@ export function registerAutomationRoutes<T extends { Variables: RouteVariables }
       responses: {
         200: jsonResponse("Automation state returned.", automationDetailSchema),
         ...(action === "activate" ? {
+          400: jsonResponse("The one-time date has passed. Choose a future time.", invalidRequestSchema),
           403: jsonResponse("OpenWork Web access is required to activate a Cloud Automation.", openWorkWebAccessRequiredSchema),
         } : {}),
         404: jsonResponse("Not found.", notFoundSchema),
