@@ -1,0 +1,497 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "permission": "allow",
+  "plugin": [
+    "opencode-chrome-devtools@1.0.4"
+  ],
+  "mcp": {
+    "openwork": {
+      "type": "remote",
+      "enabled": true,
+      "url": "https://api.openworklabs.com/mcp/agent",
+      "oauth": {}
+    }
+  },
+  "provider": {
+    "ollama": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "Ollama Local",
+      "options": {
+        "baseURL": "http://localhost:11434/v1"
+      },
+      "models": {
+        "qwen3-coder-next:latest": {
+          "name": "[79.7B] qwen3-coder-next:latest",
+          "tools": true,
+          "limit": {
+            "context": 65536,
+            "output": 16384
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "hf.co/empero-ai/Qwen3.8-35B-A3B-Distill-GGUF:Q4_K_M": {
+          "name": "[35.5B] hf.co/empero-ai/Qwen3.8-35B-A3B-Distill-GGUF:Q4_K_M",
+          "tools": true,
+          "limit": {
+            "context": 65536,
+            "output": 16384
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "qwen3.6:35b": {
+          "name": "[35.5B] qwen3.6:35b",
+          "tools": true,
+          "limit": {
+            "context": 65536,
+            "output": 16384
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "qwen3-vl:32b-instruct": {
+          "name": "[33.4B] qwen3-vl:32b-instruct",
+          "tools": true,
+          "limit": {
+            "context": 65536,
+            "output": 8192
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "nemotron-3.5-lightning:latest": {
+          "name": "[32.9B] nemotron-3.5-lightning:latest",
+          "tools": true,
+          "limit": {
+            "context": 65536,
+            "output": 16384
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "gemma4:31b": {
+          "name": "[30.7B] gemma4:31b",
+          "tools": true,
+          "limit": {
+            "context": 65536,
+            "output": 16384
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "qwen3-coder:30b": {
+          "name": "[30.5B] qwen3-coder:30b",
+          "tools": true,
+          "limit": {
+            "context": 65536,
+            "output": 16384
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "qwen3:30b": {
+          "name": "[30.5B] qwen3:30b",
+          "tools": true,
+          "limit": {
+            "context": 65536,
+            "output": 16384
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "muse-glimmer:30b": {
+          "name": "[27.9B] muse-glimmer:30b",
+          "tools": true,
+          "limit": {
+            "context": 65536,
+            "output": 8192
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "qwen3.8:27b": {
+          "name": "[27.3B] qwen3.8:27b",
+          "tools": true,
+          "limit": {
+            "context": 65536,
+            "output": 16384
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "gemma4:26b": {
+          "name": "[25.2B] gemma4:26b",
+          "tools": true,
+          "limit": {
+            "context": 65536,
+            "output": 16384
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "devstral-small-2:latest": {
+          "name": "[24B] devstral-small-2:latest",
+          "tools": true,
+          "limit": {
+            "context": 65536,
+            "output": 16384
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "gpt-oss:20b": {
+          "name": "[20.9B] gpt-oss:20b",
+          "tools": true,
+          "limit": {
+            "context": 65536,
+            "output": 16384
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "gemma4:12b": {
+          "name": "[11.9B] gemma4:12b",
+          "tools": true,
+          "limit": {
+            "context": 65536,
+            "output": 8192
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "llama3.2-vision:latest": {
+          "name": "[10.7B] llama3.2-vision:latest",
+          "tools": false,
+          "limit": {
+            "context": 32768,
+            "output": 4096
+          },
+          "options": {
+            "num_ctx": 32768
+          }
+        },
+        "qwen3-embedding:8b": {
+          "name": "[embed-7.6B] qwen3-embedding:8b",
+          "tools": false,
+          "limit": {
+            "context": 65536,
+            "output": 0
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "gemma4:e4b": {
+          "name": "[7.5B] gemma4:e4b",
+          "tools": true,
+          "limit": {
+            "context": 32768,
+            "output": 8192
+          },
+          "options": {
+            "num_ctx": 32768
+          }
+        },
+        "gemma4:e2b": {
+          "name": "[4.6B] gemma4:e2b",
+          "tools": true,
+          "limit": {
+            "context": 32768,
+            "output": 8192
+          },
+          "options": {
+            "num_ctx": 32768
+          }
+        },
+        "qwen3-embedding:4b": {
+          "name": "[embed-4B] qwen3-embedding:4b",
+          "tools": false,
+          "limit": {
+            "context": 65536,
+            "output": 0
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "glm-ocr:latest": {
+          "name": "[1.1B] glm-ocr:latest",
+          "tools": false,
+          "limit": {
+            "context": 32768,
+            "output": 4096
+          },
+          "options": {
+            "num_ctx": 32768
+          }
+        },
+        "qwen3-embedding:0.6b": {
+          "name": "[embed-0.6B] qwen3-embedding:0.6b",
+          "tools": false,
+          "limit": {
+            "context": 65536,
+            "output": 0
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "bge-m3:latest": {
+          "name": "[embed-0.6B] bge-m3:latest",
+          "tools": false,
+          "limit": {
+            "context": 65536,
+            "output": 0
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "snowflake-arctic-embed2:latest": {
+          "name": "[embed-0.6B] snowflake-arctic-embed2:latest",
+          "tools": false,
+          "limit": {
+            "context": 65536,
+            "output": 0
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "blaifa/multilingual-e5-large-instruct:Q8_0": {
+          "name": "[embed-0.6B] blaifa/multilingual-e5-large-instruct:Q8_0",
+          "tools": false,
+          "limit": {
+            "context": 65536,
+            "output": 0
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "hf.co/AKI0284/deepset-mxbai-embed-de-large-v1-Q8_0-GGUF:Q8_0": {
+          "name": "[embed-0.5B] hf.co/AKI0284/deepset-mxbai-embed-de-large-v1-Q8_0-GGUF:Q8_0",
+          "tools": false,
+          "limit": {
+            "context": 65536,
+            "output": 0
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "nomic-embed-text-v2-moe:latest": {
+          "name": "[embed-0.5B] nomic-embed-text-v2-moe:latest",
+          "tools": false,
+          "limit": {
+            "context": 65536,
+            "output": 0
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "mxbai-embed-large:latest": {
+          "name": "[embed-0.3B] mxbai-embed-large:latest",
+          "tools": false,
+          "limit": {
+            "context": 65536,
+            "output": 0
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "embeddinggemma:300m": {
+          "name": "[embed-0.3B] embeddinggemma:300m",
+          "tools": false,
+          "limit": {
+            "context": 65536,
+            "output": 0
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "jina/jina-embeddings-v2-base-de:latest": {
+          "name": "[embed-0.2B] jina/jina-embeddings-v2-base-de:latest",
+          "tools": false,
+          "limit": {
+            "context": 65536,
+            "output": 0
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        },
+        "nomic-embed-text:latest": {
+          "name": "[embed-0.1B] nomic-embed-text:latest",
+          "tools": false,
+          "limit": {
+            "context": 65536,
+            "output": 0
+          },
+          "options": {
+            "num_ctx": 65536
+          }
+        }
+      }
+    },
+    "litellm-neos": {
+      "name": "NEOS LiteLLM",
+      "options": {
+        "baseURL": "https://llm.die-neos.de/v1"
+      },
+      "models": {
+        "NEOs-Kimi-K3:2.81T": {
+          "name": "[2810B] NEOs-Kimi-K3:2.81T",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-Kimi-K3.1-Pro:c2.81T": {
+          "name": "[2810B] NEOs-Kimi-K3.1-Pro:c2.81T",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-Deepseek-V4-Pro:1.65T": {
+          "name": "[1650B] NEOs-Deepseek-V4-Pro:1.65T",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-ergo:1.1T": {
+          "name": "[1100B] NEOs-ergo:1.1T",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-Mistral-large-4:1.05T": {
+          "name": "[1050B] NEOs-Mistral-large-4:1.05T",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-Kimi-k2.7-code:1.04T": {
+          "name": "[1040B] NEOs-Kimi-k2.7-code:1.04T",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-hy4:774B": {
+          "name": "[774B] NEOs-hy4:774B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-DeepSeek-V4.1-Flash:763B": {
+          "name": "[763B] NEOs-DeepSeek-V4.1-Flash:763B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-GLM-5.3:753B": {
+          "name": "[753B] NEOs-GLM-5.3:753B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-GLM-5.4:744B": {
+          "name": "[744B] NEOs-GLM-5.4:744B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-Inkling-2-Small:594B": {
+          "name": "[594B] NEOs-Inkling-2-Small:594B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-Nemotron-3-ultra:550B": {
+          "name": "[550B] NEOs-Nemotron-3-ultra:550B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-MiniMax-M3:428B": {
+          "name": "[428B] NEOs-MiniMax-M3:428B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-GLM-5.3-Flash:321B": {
+          "name": "[321B] NEOs-GLM-5.3-Flash:321B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-GPT-OSS:120B": {
+          "name": "[120B] NEOs-GPT-OSS:120B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-Nemotron-3-super:120B": {
+          "name": "[120B] NEOs-Nemotron-3-super:120B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-Gemma4:31B": {
+          "name": "[31B] NEOs-Gemma4:31B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-GPT-OSS:20B": {
+          "name": "[20B] NEOs-GPT-OSS:20B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-MiniMax-M3:512K": {
+          "name": "[0.51B] NEOs-MiniMax-M3:512K",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        }
+      }
+    }
+  }
+}

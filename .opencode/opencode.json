@@ -351,6 +351,141 @@
           }
         }
       }
+    },
+    "litellm-neos": {
+      "name": "NEOS LiteLLM",
+      "options": {
+        "baseURL": "https://llm.die-neos.de/v1"
+      },
+      "models": {
+        "NEOs-Kimi-K3:2.81T": {
+          "name": "[2810B] NEOs-Kimi-K3:2.81T",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-Kimi-K3.1-Pro:2.81T": {
+          "name": "[2810B] NEOs-Kimi-K3.1-Pro:2.81T",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-DeepSeek-V4-Pro:1.65T": {
+          "name": "[1650B] NEOs-DeepSeek-V4-Pro:1.65T",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-ergo:1.1T": {
+          "name": "[1100B] NEOs-ergo:1.1T",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-Mistral-large-4:1.05T": {
+          "name": "[1050B] NEOs-Mistral-large-4:1.05T",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-Kimi-k2.7-code:1.04T": {
+          "name": "[1040B] NEOs-Kimi-k2.7-code:1.04T",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-hy4:774B": {
+          "name": "[774B] NEOs-hy4:774B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-DeepSeek-V4.1-Flash:763B": {
+          "name": "[763B] NEOs-DeepSeek-V4.1-Flash:763B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-GLM-5.3:753B": {
+          "name": "[753B] NEOs-GLM-5.3:753B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-GLM-5.4:744B": {
+          "name": "[744B] NEOs-GLM-5.4:744B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-Inkling-2-Small:594B": {
+          "name": "[594B] NEOs-Inkling-2-Small:594B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-Nemotron-3-ultra:550B": {
+          "name": "[550B] NEOs-Nemotron-3-ultra:550B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-MiniMax-M3:428B": {
+          "name": "[428B] NEOs-MiniMax-M3:428B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-GLM-5.3-Flash:321B": {
+          "name": "[321B] NEOs-GLM-5.3-Flash:321B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-GPT-OSS:120B": {
+          "name": "[120B] NEOs-GPT-OSS:120B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-Nemotron-3-super:120B": {
+          "name": "[120B] NEOs-Nemotron-3-super:120B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-Gemma4:31B": {
+          "name": "[31B] NEOs-Gemma4:31B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        },
+        "NEOs-GPT-OSS:20B": {
+          "name": "[20B] NEOs-GPT-OSS:20B",
+          "limit": {
+            "context": 128000,
+            "output": 8192
+          }
+        }
+      },
+      "npm": "@ai-sdk/openai-compatible"
     }
   }
 }
